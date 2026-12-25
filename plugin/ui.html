@@ -1,0 +1,36 @@
+<!doctype html><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}body{font:12px/1.55 Inter,-apple-system,sans-serif;color:var(--figma-color-text,#242237);margin:22px}h1{font-size:22px;letter-spacing:-1px;margin:0}i{font-style:normal;color:#846aff}p{opacity:.74;margin:6px 0 14px}button,a{padding:11px;border:0;display:block;width:100%;background:#6547ea;color:white;border-radius:9px;font:600 13px -apple-system,sans-serif;text-align:center;cursor:pointer;text-decoration:none;margin-bottom:9px}button:disabled{opacity:.45}#load{background:#eeeaff;color:#5337c8}#status{margin:14px 0 8px;overflow-wrap:anywhere}#notes{white-space:pre-wrap;max-height:80px;overflow:auto;font-size:11px;opacity:.8}#view{display:flex;gap:6px;margin-top:10px}img{object-fit:contain;width:48%;height:84px;background:#ddd}a{background:#127359} [hidden]{display:none!important}
+</style>
+<style>#choices{max-height:157px;overflow:auto}#choices button{background:var(--figma-color-bg-secondary,#f3f2fc);color:inherit;text-align:left;overflow-wrap:anywhere;padding:8px 10px}#near{background:transparent;color:var(--figma-color-text-brand,#7358db);padding:2px 0 5px;font-size:12px}#notes{max-height:110px}</style>
+<h1><i>◩</i> LayerPort <small style="font-size:11px;letter-spacing:0;opacity:.65">0.6</small></h1><p>保留文字和圆角裁切。印刷尺寸在 Mac 端确认。</p>
+<button id="save">导出选区 → Mac</button><button id="load">从 Illustrator 导入</button><input id="file" type="file" accept=".layerport,.json" hidden>
+<button id="near">从当前视野选择画框</button><div id="choices"></div>
+<div id="status">离线转换 · 不上传设计文件</div><a id="link" hidden>下载转换文件</a><div id="notes"></div><div id="view"></div>
+<script>
+const el=id=>document.getElementById(id),send=m=>parent.postMessage({pluginMessage:m},'*');
+function busy(b){el('save').disabled=el('load').disabled=el('near').disabled=b;if(b){el('choices').replaceChildren();el('link').hidden=true;el('view').replaceChildren();el('notes').innerText='';el('status').textContent='处理中…'}}
+el('save').onclick=()=>{busy(true);send({action:'save'})};
+el('near').onclick=()=>{busy(true);send({action:'nearby'})};
+el('load').onclick=()=>el('file').click();
+el('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;busy(true);try{send({action:'load',doc:JSON.parse((await f.text()).replace(/^\uFEFF/,''))})}catch(_){el('status').textContent='无法读取，请选择 .layerport 文件。';busy(false)}e.target.value=''};
+onmessage=e=>{
+ const m=e.data.pluginMessage;if(!m)return;
+ if(m.status)el('status').textContent=m.status;
+ if(m.options){
+  busy(false);el('status').textContent='点画框名称直接导出，原稿保持不变。';
+  for(const a of m.options){const b=document.createElement('button');b.textContent=a.name+'  ·  '+a.w+' × '+a.h;b.onclick=()=>{busy(true);send({action:'save',id:a.id})};el('choices').appendChild(b)}
+ }
+ if(m.error){el('status').textContent=m.error;busy(false)}
+ if(m.doc){
+  busy(false);const a=el('link');if(a.href)URL.revokeObjectURL(a.href);
+  a.href=URL.createObjectURL(new Blob([JSON.stringify(m.doc)],{type:'application/octet-stream'}));
+  a.download=(m.doc.name.replace(/[\\/:*?"<>|]/g,'-')||'Figma')+'.layerport';a.hidden=false;
+  el('status').textContent=m.doc.name+' · '+m.doc.liveText+'/'+m.doc.sourceText+' 层文字可编辑，下载后用 Mac 版 0.6 打开';el('notes').innerText=m.doc.notes.join('\n');
+ }
+ if(m.preview){
+  busy(false);el('notes').innerText=m.notes.join('\n');
+  if(m.ref){el('status').textContent+=' · 左为原稿，右为转换结果';for(const src of [m.ref,m.preview]){const img=new Image();img.src='data:image/png;base64,'+src;el('view').appendChild(img)}}
+ }
+}
+</script>

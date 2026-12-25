@@ -1,0 +1,294 @@
+import SwiftUI
+import UniformTypeIdentifiers
+
+let ink=Color(red:0.113,green:0.105,blue:0.175)
+let accent=Color(red:0.36,green:0.245,blue:0.88)
+let pale=Color(red:0.956,green:0.95,blue:0.99)
+let assets=Bundle.main.resourceURL!
+func choose(_ directory:Bool=false,_ label:String="打开")->URL?{
+ let p=NSOpenPanel();p.canChooseDirectories=directory;p.canChooseFiles = !directory;p.canCreateDirectories=directory;p.prompt=label
+ return p.runModal() == .OK ? p.url:nil
+}
+final class StateModel:ObservableObject{
+ @Published var showProof=false
+ @Published var incoming=true
+ @Published var input:Obj?
+ @Published var images:[NSImage?]=[nil,nil,nil]
+ @Published var index=0
+ @Published var job:Job?
+ @Published var busy=false
+ @Published var warning=""
+ @Published var report=""
+ @Published var score=""
+ @Published var manual=false
+ @Published var printMode=false
+ @Published var outline=false
+ @Published var includeFonts=false
+ @Published var includeBrief=false
+ @Published var briefs=BriefLibrary.read(){didSet{briefs.persist()}}
+ @Published var editingBrief=false
+ @Published var copied=false
+ @Published var exported:URL?
+ var spec:String{
+  let size:String
+  if printMode,let plan=plan{
+   size="成品尺寸        "+plan.description+"\n印刷出血        上下左右各 3 mm，已含出血"
+  }else if let d=input,let w=d["w"] as? Double,let h=d["h"] as? Double{
+   size=String(format:"画板尺寸        %.2f × %.2f pt，未设置印刷出血",w,h)
+  }else{size="成品尺寸        待载入设计稿"}
+  return briefs.last.render(name:input == nil ? "印刷品":name,size:size,outline:outline)
+ }
+ var packing:Bool{includeBrief || includeFonts}
+ func copySpec(){
+  let clip=NSPasteboard.general;clip.clearContents()
+  copied=clip.setString(spec,forType:.string)
+  DispatchQueue.main.asyncAfter(deadline:.now()+1.8){self.copied=false}
+ }
+ func changed(){
+  if !busy && !waiting && job != nil{score="";job=nil;index=0;images[1]=nil;images[2]=nil;exported=nil;warning=""}
+ }
+ var plan:PrintPlan?{PrintPlan(input)}
+ var printSummary:String{
+  if printMode,let p=plan{return "成品 "+p.description+"  ·  四边出血 3 mm  ·  RGB"}
+  return "本机处理   ·   1 px = 1 pt   ·   RGB"
+ }
+ @Published var pluginHelp=false
+ @Published var showReport=false
+ @Published var waiting=false
+ var name:String{input?["name"] as? String ?? (incoming ? "尚未导入画框":"Illustrator 当前画板")}
+ var stats:String{
+  if let d=input{ return String(format:"%.1f × %.1f  ·  %@",d["w"] as? Double ?? 0,d["h"] as? Double ?? 0,incoming ? "px":"pt") }
+  return incoming ? "用插件导出一个画框":"请先在 AI 中选中目标画板"
+ }
+ func reset(){
+  job=nil;report="";score="";images=[nil,nil,nil];index=0;warning="";input=nil;waiting=false;printMode=false;exported=nil
+ }
+ func receive(_ url:URL){
+  guard !busy else{return}
+  do{
+   let d=try loadDoc(url)
+   reset();showProof=false;incoming=d["source"] as? String=="figma";input=d
+   printMode=plan?.standard != nil
+   if let data=try? pngData(d["ref"]){images[0]=NSImage(data:data)}
+   report=(d["notes"] as? [String] ?? []).joined(separator:"\n")
+   if incoming,d["sourceText"]==nil,(report.contains("裁切或蒙版组") || report.contains("文字填充")){
+    warning="旧文件已合并部分文字。请用新版 Figma 插件重新导出。"
+   }
+   if !incoming{warning="来自 Illustrator 的文件已就绪。请在 Figma 插件点「从 Illustrator 导入」。"}
+  }catch{warning=error.localizedDescription}
+ }
+ func plugin(){
+  do{
+   let fm=FileManager.default
+   let root=try fm.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).child("LayerPort")
+   try fm.createDirectory(at:root,withIntermediateDirectories:true)
+   let folder=root.child("Figma-0.6.0")
+   if !fm.fileExists(atPath:folder.path){try fm.copyItem(at:assets.child("plugin"),to:folder)}
+   NSWorkspace.shared.activateFileViewerSelecting([folder.child("manifest.json")])
+   pluginHelp=true
+  }catch{warning=error.localizedDescription}
+ }
+ func go(){
+  if incoming && input==nil{if let u=choose(){receive(u)};return}
+  guard let out=choose(true,"保存到此文件夹") else{return}
+  let finalURL=Delivery.destination(at:out,name:name,printPlan:printMode ? plan:nil,outline:outline,incoming:incoming)
+  let curves=incoming && outline
+  exported=nil
+  warning="";busy=true;waiting=false;score="";index=0;images[1]=nil;images[2]=nil;job=nil
+  let d=incoming ? input:nil
+  let useBleed=incoming && printMode
+  if !incoming{images[0]=nil;input=nil;report=""}
+  DispatchQueue.global(qos:.userInitiated).async{
+   do{
+    let j=try prepare(d,dir:Delivery.workingDirectory(),template:assets.child("bridge.jsx"),printMode:useBleed,outline:curves,destination:finalURL)
+    DispatchQueue.main.async{
+     self.job=j;self.busy=false
+     if self.manual{self.fallback("")}else{self.automate(j)}
+    }
+   }catch{DispatchQueue.main.async{self.busy=false;self.warning=error.localizedDescription}}
+  }
+ }
+ func fallback(_ reason:String){
+  busy=false;waiting=true
+  warning=reason+"请在 AI 的「文件 › 脚本 › 其他脚本」中选择 LayerPort.jsx。"
+  if let j=job{NSWorkspace.shared.activateFileViewerSelecting([j.script])}
+ }
+ func automate(_ j:Job){
+  guard let ai=NSWorkspace.shared.urlForApplication(withBundleIdentifier:"com.adobe.illustrator") else{fallback("未定位到 Illustrator。");return}
+  busy=true
+  NSWorkspace.shared.openApplication(at:ai,configuration:.init()){_,err in
+   DispatchQueue.main.async{
+    if err != nil{self.fallback("无法启动 Illustrator。");return}
+    // Apple events are sent on the main thread through NSAppleScript.
+    var e:NSDictionary?
+    _=NSAppleScript(source:j.command)?.executeAndReturnError(&e)
+    self.busy=false
+    if !self.check(){ self.fallback("自动连接未完成。") }
+   }
+  }
+ }
+ @discardableResult func check()->Bool{
+  guard let j=job,let msg=try? String(contentsOf:j.report,encoding:.utf8) else{return false}
+  let lines=msg.trimmingCharacters(in:CharacterSet(charactersIn:"\u{feff}")).components(separatedBy:CharacterSet.newlines).filter{!$0.isEmpty}
+  report=lines.dropFirst().joined(separator:"\n");waiting=false
+  guard lines.first=="OK",FileManager.default.fileExists(atPath:j.result.path) else{warning=lines.first ?? "未写入文件";return true}
+  warning=""
+  if !incoming{ receiveExport(j) }
+  else{
+   if printMode,let p=plan{
+    do{try p.verify(j.result);report="成品和四边 3 mm 出血已通过文件复核\n"+report}
+    catch{warning=error.localizedDescription}
+   }
+   if let final=NSImage(contentsOf:j.dir.child("result.png")){
+    images[1]=final;index=1
+    do{let dif=try compare(j.dir.child("source.png"),j.dir.child("result.png"));images[2]=dif.image;score=(printMode && warning.isEmpty ? "出血复核通过  ·  ":"")+dif.score}
+    catch{score=error.localizedDescription}
+   }else{score="未得到结果校样，请在 Illustrator 校对。"}
+  }
+  var reveal=j.result
+  if incoming && packing && warning.isEmpty{
+   do{
+    let pack=try Delivery.bundle(ai:j.result,jobDir:j.dir,spec:includeBrief ? spec:nil,fonts:includeFonts,license:assets.child("OFL.txt"))
+    reveal=pack.file
+    report="供应商包已生成 · 字体文件 \(pack.included) 个\n"+report
+    if !pack.skipped.isEmpty{
+     warning="部分字体仅列出名称，详情见字体清单。"
+     report="未附字体文件 · "+pack.skipped.joined(separator:"、")+"\n"+report
+    }
+   }catch{warning="AI 已保存，交付包生成失败。"+error.localizedDescription}
+  }
+  exported=reveal
+  if warning.isEmpty || reveal != j.result{Delivery.cleanup(j.dir)}
+  NSWorkspace.shared.activateFileViewerSelecting([reveal]);return true
+ }
+ func receiveExport(_ j:Job){
+  if let d=try? loadDoc(j.result){input=d;images[0]=NSImage(contentsOf:j.dir.child("source.png"))}
+  score="在 Figma 插件内导入 Figma.layerport"
+ }
+ var done:Bool{job != nil && !waiting && !busy && !score.isEmpty}
+}
+
+struct LPButton:ButtonStyle{
+ var primary=false
+ func makeBody(configuration:Configuration)->some View{
+  configuration.label.font(.system(size:13,weight:.semibold)).padding(.horizontal,13).frame(height:36)
+   .foregroundColor(primary ? .white:accent).background(primary ? accent:pale,in:RoundedRectangle(cornerRadius:9)).opacity(configuration.isPressed ? 0.68:1)
+ }
+}
+struct MainView:View{
+ @StateObject var m=StateModel()
+ @State var over=false
+ let clock=Timer.publish(every:1.5,on:.main,in:.common).autoconnect()
+ var body:some View{
+  VStack(spacing:20){
+   HStack(spacing:11){
+    Image(systemName:"square.3.layers.3d").font(.system(size:20,weight:.bold)).foregroundStyle(.white).frame(width:39,height:39).background(accent.gradient,in:RoundedRectangle(cornerRadius:11))
+    Text("LayerPort").font(.system(size:23,weight:.bold,design:.rounded))
+    Text("0.6  BETA").font(.system(size:10,weight:.bold)).foregroundColor(accent).padding(5).background(pale,in:Capsule())
+    Spacer()
+    if m.showProof{Text("本机处理").font(.system(size:12)).foregroundColor(.secondary)}else{Button("安装 LayerPort 插件"){m.plugin()}.buttonStyle(LPButton())}
+   }
+   HStack(spacing:6){
+    ForEach([true,false],id:\.self){ forward in
+     Button{m.showProof=false;if m.incoming != forward{m.reset();m.incoming=forward}}label:{
+      Text(forward ? "Figma   →   Illustrator":"Illustrator   →   Figma").font(.system(size:14,weight:.semibold)).frame(maxWidth:.infinity).frame(height:38)
+       .background(!m.showProof && m.incoming==forward ? Color.white:.clear,in:RoundedRectangle(cornerRadius:8)).foregroundColor(!m.showProof && m.incoming==forward ? ink:.secondary)
+     }.buttonStyle(.plain)
+    }
+    Button{m.showProof=true}label:{
+     Text("校样对比").font(.system(size:14,weight:.semibold)).frame(maxWidth:.infinity).frame(height:38).background(m.showProof ? Color.white:.clear,in:RoundedRectangle(cornerRadius:8)).foregroundColor(m.showProof ? ink:.secondary)
+    }.buttonStyle(.plain)
+   }.padding(4).background(Color.black.opacity(0.045),in:RoundedRectangle(cornerRadius:11)).disabled(m.busy)
+   if m.showProof{ProofPanel()}else{
+   HStack(spacing:22){
+    preview
+    VStack(alignment:.leading,spacing:10){
+     Text(m.incoming ? "FIGMA  /  SOURCE":"ILLUSTRATOR  /  SOURCE").font(.system(size:10,weight:.bold)).tracking(1.4).foregroundColor(accent)
+     Text(m.name).lineLimit(2).font(.system(size:18,weight:.bold))
+     Text(m.stats).foregroundColor(.secondary).font(.system(size:12))
+     Divider()
+     if m.incoming{
+      if let source=m.input?["sourceText"] as? Int,let live=m.input?["liveText"] as? Int{
+       Label("原生文字 \(live) / \(source) 层",systemImage:"textformat").foregroundColor(live==source ? ink:.orange)
+      }else{Label("文字优先保留为文本框",systemImage:"textformat")}
+      if let plan=m.plan {
+       Toggle("原稿含 3 mm 出血",isOn:$m.printMode).toggleStyle(.checkbox).disabled(m.busy || m.waiting)
+        .onChange(of:m.printMode){_ in m.changed()}
+       if m.printMode {
+        Text(plan.description).font(.system(size:14,weight:.semibold)).foregroundColor(accent)
+        Text("10 px = 1 mm，四边各留 30 px").font(.system(size:12)).foregroundColor(.secondary)
+       }else{Text("原尺寸 · 1 px = 1 pt，无出血").font(.system(size:12)).foregroundColor(.secondary)}
+      }else{
+       Label("圆角裁切保留文字",systemImage:"rectangle.dashed")
+       Label("按含出血尺寸识别 A 系列",systemImage:"ruler")
+      }
+      Divider()
+      VStack(alignment:.leading,spacing:10){
+       HStack{Text("供应商交付").font(.system(size:14,weight:.semibold));Spacer();Label("图片内嵌",systemImage:"checkmark.circle.fill").font(.system(size:11)).foregroundColor(.teal)}
+       HStack(spacing:22){
+        Toggle("文字转曲",isOn:$m.outline).onChange(of:m.outline){_ in m.changed()}
+        Toggle("打包字体",isOn:$m.includeFonts).onChange(of:m.includeFonts){_ in m.changed()}
+       }
+       Text(m.outline ? "转曲后无法改字，Figma 原稿保持不变。":"保留可编辑文字。").font(.system(size:12)).foregroundColor(.secondary)
+       if m.includeFonts{Text("自动附带可识别的 OFL 字体，其他字体列出名称。").font(.system(size:11)).foregroundColor(.secondary).fixedSize(horizontal:false,vertical:true)}
+       Toggle("附制作说明",isOn:$m.includeBrief).onChange(of:m.includeBrief){_ in m.changed()}
+       HStack{
+        Button("填写制作说明"){m.editingBrief=true}.buttonStyle(LPButton())
+        Button(m.copied ? "已复制":"复制说明"){m.copySpec()}.buttonStyle(LPButton())
+       }
+       Text(m.packing ? "输出 AI 和供应商 ZIP，压缩包内含 AI。":"仅输出一个 AI，无需另发图片。").font(.system(size:11)).foregroundColor(.secondary)
+      }.toggleStyle(.checkbox).disabled(m.busy || m.waiting)
+     }else{
+      Text("导出当前画板的可见对象。\n在 Figma 中打开插件，选择\n「从 Illustrator 导入」。").lineSpacing(5)
+     }
+     Spacer(minLength:3)
+     if !m.report.isEmpty{Button("查看转换记录  ↗"){m.showReport=true}.buttonStyle(.plain).foregroundColor(accent)}
+     Toggle("手动运行 AI 脚本",isOn:$m.manual).toggleStyle(.checkbox).disabled(m.busy)
+     Button{m.go()}label:{Text(m.busy ? "正在处理…":m.incoming ? (m.input==nil ? "选择交换文件":m.packing ? "生成 AI 和供应商包":m.outline ? "生成转曲 AI":"生成可编辑 AI"):"导出当前画板").frame(maxWidth:.infinity)}.buttonStyle(LPButton(primary:true)).disabled(m.busy)
+    }.font(.system(size:13)).frame(width:265)
+   }
+   Divider()
+   HStack{
+    Circle().fill(m.warning.isEmpty ? Color.teal:Color.orange).frame(width:7,height:7)
+    Text(!m.warning.isEmpty ? m.warning:m.done ? m.score:m.busy ? "请留意 Illustrator 的提示，转换中请勿切换画板。":m.printSummary).font(.system(size:12)).foregroundColor(.secondary).lineLimit(3).textSelection(.enabled)
+    Spacer()
+    if let u=m.exported{Button("显示交付文件"){NSWorkspace.shared.activateFileViewerSelecting([u])}.buttonStyle(.plain).foregroundColor(accent)}
+    else if let j=m.job,!m.busy{Button("查看任务"){NSWorkspace.shared.open(j.dir)}.buttonStyle(.plain).foregroundColor(accent)}
+   }.frame(minHeight:32)
+   }
+  }.padding(24).frame(minWidth:830,minHeight:690).background(Color.white).foregroundColor(ink).preferredColorScheme(.light)
+   .sheet(isPresented:$m.editingBrief){BriefEditor(m:m)}
+   .onOpenURL{m.receive($0)}.onReceive(clock){_ in if m.waiting{m.check()}}
+   .alert("一次性导入 Figma 插件",isPresented:$m.pluginHelp){Button("知道了"){} }message:{Text("在 Figma 桌面端打开一个设计文件。进入「插件 › 开发 › 从 manifest 导入插件」，选取 Finder 中的 manifest.json。之后即可运行 LayerPort。")}
+   .sheet(isPresented:$m.showReport){VStack(alignment:.leading){Text("转换记录").font(.title2.bold());ScrollView{Text(m.report).frame(maxWidth:.infinity,alignment:.leading).textSelection(.enabled).lineSpacing(5)};Button("关闭"){m.showReport=false}.buttonStyle(LPButton())}.padding(24).frame(width:480,height:360)}
+ }
+ var preview:some View{
+  VStack(spacing:14){
+   if let im=m.images[m.index]{
+    Image(nsImage:im).resizable().interpolation(.high).scaledToFit().frame(maxWidth:.infinity,maxHeight:.infinity)
+    HStack{
+     if m.images[1] != nil{
+      Picker("",selection:$m.index){Text("原稿").tag(0);Text("结果").tag(1);if m.images[2] != nil{Text("差异").tag(2)}}.labelsHidden().pickerStyle(.segmented).frame(width:196)
+     }
+     Spacer()
+     if m.incoming{Button("更换文件"){if let u=choose(){m.receive(u)}}.buttonStyle(.plain).foregroundColor(accent).disabled(m.busy)}
+    }
+   }else{
+    Spacer()
+    Image(systemName:m.incoming ? "square.and.arrow.down.on.square":"square.dashed.inset.filled").font(.system(size:44,weight:.light)).foregroundColor(accent)
+    Text(m.incoming ? "拖入 .layerport 文件":"读取 Illustrator 当前画板").font(.system(size:19,weight:.semibold))
+    Text(m.incoming ? "在 Figma 选中画框，运行 LayerPort 插件\n点击「导出选区 → Mac」并下载文件":"打开需要转换的 AI 文件\n选择目标画板后，点击右侧导出").multilineTextAlignment(.center).lineSpacing(5).foregroundColor(.secondary)
+    if m.incoming{Button("载入示例"){m.receive(assets.child("Demo.layerport"))}.buttonStyle(LPButton()).disabled(m.busy)}
+    Spacer()
+   }
+  }.padding(18).frame(maxWidth:.infinity,maxHeight:.infinity).background(pale.opacity(over ? 1:0.52),in:RoundedRectangle(cornerRadius:15))
+   .overlay(RoundedRectangle(cornerRadius:15).strokeBorder(accent.opacity(over ? 1:0.26),style:StrokeStyle(lineWidth:1,dash:[5,5])))
+   .onDrop(of:[UTType.fileURL.identifier],isTargeted:$over){providers in
+    guard let item=providers.first,!m.busy else{return false}
+    item.loadDataRepresentation(forTypeIdentifier:UTType.fileURL.identifier){d,_ in if let d=d,let u=URL(dataRepresentation:d,relativeTo:nil){DispatchQueue.main.async{m.receive(u)}}};return true
+   }
+ }
+}
+@main struct LayerPortApp:App{
+ var body:some Scene{Window("LayerPort",id:"main"){MainView()}.defaultSize(width:910,height:740).windowResizability(.contentMinSize)}
+}
