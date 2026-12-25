@@ -17,6 +17,10 @@ final class StateModel:ObservableObject{
  @Published var extraFolder=UserDefaults.standard.url(forKey:"receiveFolder")
  @Published var autoReceive=UserDefaults.standard.object(forKey:"handoff") as? Bool ?? true {didSet{UserDefaults.standard.set(autoReceive,forKey:"handoff")}}
  let handoff=Handoff()
+ private let receiver=DispatchQueue(label:"studio.ning.layerport.inbox",qos:.utility)
+ private var scanning=false
+ private var queued:(URL,Obj)?
+ private var lastTicket:String?
  @Published var reusable:ReusableAI?
  @Published var allowReuse=true
  var copying=false
@@ -24,15 +28,27 @@ final class StateModel:ObservableObject{
  var boards:[Obj]{input.map{pages($0)} ?? []}
  var selectedBoard:Obj?{boards.indices.contains(boardNumber) ? boards[boardNumber]:nil}
  var printEligible:Bool{!boards.isEmpty && boards.allSatisfy{PrintPlan($0) != nil}}
+ private var canReceive:Bool{autoReceive && !busy && !waiting && !editingBrief && !showReport && NSApp.modalWindow==nil}
  func checkHandoff(){
-  guard autoReceive,!busy,!waiting,!editingBrief,!showReport,NSApp.modalWindow==nil else{return}
-  guard let (url,d)=handoff.next() else{
-   if handoff.unreadable && input==nil && warning.isEmpty{warning="无法读取某个接收目录。你仍可拖入文件。"}
+  guard canReceive,!scanning else{return}
+  if let item=queued{
+   queued=nil
+   if let id=item.1["handoff"] as? String,id==lastTicket{return}
+   receive(item.0,parsed:item.1)
+   NSApp.activate(ignoringOtherApps:true)
+   if let w=NSApp.windows.first(where:{$0.title=="LayerPort"}){w.deminiaturize(nil);w.makeKeyAndOrderFront(nil)}
    return
   }
-  receive(url,parsed:d)
-  NSApp.activate(ignoringOtherApps:true)
-  if let w=NSApp.windows.first(where:{$0.title=="LayerPort"}){w.deminiaturize(nil);w.makeKeyAndOrderFront(nil)}
+  scanning=true
+  receiver.async{[weak self] in
+   guard let self=self else{return}
+   let hit=self.handoff.next(),denied=self.handoff.unreadable
+   DispatchQueue.main.async{
+    self.scanning=false
+    if denied && self.input==nil && self.warning.isEmpty{self.warning="无法读取某个接收目录。你仍可拖入文件。"}
+    if let hit=hit,self.autoReceive{self.queued=hit;self.checkHandoff()}
+   }
+  }
  }
  func refreshBoard(){
   images=[nil,nil,nil];index=0;score=""
@@ -105,11 +121,12 @@ final class StateModel:ObservableObject{
   reusable=nil;copying=false;sourceURL=nil;boardNumber=0;job=nil;report="";score="";images=[nil,nil,nil];index=0;warning="";input=nil;waiting=false;printMode=false;exported=nil
  }
  func receive(_ url:URL,parsed:Obj?=nil){
-  if !url.isFileURL{if autoReceive{handoff.wake(url)};return}
+  if !url.isFileURL{if autoReceive{receiver.async{[handoff] in handoff.wake(url)}};return}
   guard !busy else{return}
   do{
    let d=try parsed ?? loadDoc(url)
-   handoff.mark(d)
+   lastTicket=d["handoff"] as? String
+   if let ticket=lastTicket{receiver.async{[handoff] in handoff.mark(["handoff":ticket])}}
    reset();showProof=false;incoming=d["source"] as? String=="figma";input=d
    if incoming && !url.path.hasPrefix(assets.path+"/"){sourceURL=url}
    printMode=printEligible && boards.allSatisfy{PrintPlan($0)?.standard != nil}
@@ -249,11 +266,10 @@ struct MainView:View{
     Spacer()
     Toggle("自动接收",isOn:$m.autoReceive).toggleStyle(.checkbox).help("接收桌面、下载和指定目录的新 LayerPort 0.7 交换文件")
     if m.autoReceive{
-     Menu(m.extraFolder?.lastPathComponent ?? "接收目录"){
-      Text("默认接收桌面和下载文件夹")
-      Button("添加或更换目录…"){if let u=choose(true,"同时接收此文件夹"){UserDefaults.standard.set(u,forKey:"receiveFolder");m.extraFolder=u}}
-      if m.extraFolder != nil{Button("仅接收桌面和下载"){UserDefaults.standard.removeObject(forKey:"receiveFolder");m.extraFolder=nil}}
-     }.frame(maxWidth:135)
+     HStack(spacing:8){
+      Button(m.extraFolder?.lastPathComponent ?? "接收目录…"){if let u=choose(true,"同时接收此文件夹"){UserDefaults.standard.set(u,forKey:"receiveFolder");m.extraFolder=u}}
+      if m.extraFolder != nil{Button("还原"){UserDefaults.standard.removeObject(forKey:"receiveFolder");m.extraFolder=nil}.help("仅接收桌面和下载文件夹")}
+     }.lineLimit(1).frame(maxWidth:145).buttonStyle(.plain).foregroundColor(accent)
     }
     if m.showProof{Text("本机处理").font(.system(size:12)).foregroundColor(.secondary)}else{Button("安装 LayerPort 插件"){m.plugin()}.buttonStyle(LPButton())}
    }
