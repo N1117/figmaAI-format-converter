@@ -36,8 +36,20 @@ func pngData(_ any:Any?) throws ->Data{
 }
 func loadDoc(_ url:URL)throws ->Obj{
  let data=try Data(contentsOf:url,options:.mappedIfSafe)
- guard data.count<350_000_000,let o=try JSONSerialization.jsonObject(with:data) as? Obj, o["version"] as? Int == 1,let src=o["source"] as? String,["figma","illustrator"].contains(src),let w=o["w"] as? Double,let h=o["h"] as? Double,w>0,h>0,max(w,h)<=16000,let kids=o["kids"] as? [Obj],!kids.isEmpty else{throw Issue("请使用 LayerPort 插件生成有效的 .layerport 文件。")}
+ guard data.count<600_000_000,let o=try JSONSerialization.jsonObject(with:data) as? Obj,
+       let version=o["version"] as? Int,[1,2].contains(version),let src=o["source"] as? String,
+       ["figma","illustrator"].contains(src),(o["boards"]==nil || (version==2 && src=="figma" && o["boards"] is [Obj])) else{throw Issue("请打开有效的 LayerPort 文件。")}
+ try validateBoards(o)
  return o
+}
+func pages(_ o:Obj)->[Obj]{(o["boards"] as? [Obj]) ?? [o]}
+func validateBoards(_ o:Obj)throws{
+ let list=pages(o)
+ guard (1...30).contains(list.count),list.allSatisfy({b in
+  guard let w=b["w"] as? Double,let h=b["h"] as? Double,w>0,h>0,max(w,h)<=16000,
+        b["source"] as? String==o["source"] as? String,let children=b["kids"] as? [Obj],!children.isEmpty,b["boards"]==nil else{return false}
+  return true
+ }) else{throw Issue("请检查画板数量、大小或内容。")}
 }
 func validateSVG(_ xml:String)throws{
  let bad="(?i)<!DOCTYPE|<!ENTITY|<\\?|<(?:[a-z0-9_]+:)?(?:script|image|foreignObject|iframe|embed|object|style|a|animate|set)\\b|\\son[a-z]+\\s*=|href\\s*=\\s*[\"'](?!#)|url\\(\\s*(?!#)|xml:base|@import|&#|\\\\"
@@ -64,8 +76,8 @@ struct PrintPlan {
   return (standard.map{$0+" · "} ?? "")+sizes.joined(separator:" × ")+" mm"
  }
  var settings:Obj{["scale":Self.pointsPerMM/Self.pxPerMM,"bleed":Self.bleedMM*Self.pointsPerMM,"width":widthMM*Self.pointsPerMM,"height":heightMM*Self.pointsPerMM]}
- func verify(_ url:URL)throws{
-  guard let pdf=CGPDFDocument(url as CFURL),pdf.numberOfPages==1,let page=pdf.page(at:1) else{throw Issue("无法读取 AI 中的印刷页面。")}
+ func verify(_ url:URL,_ index:Int=1,_ count:Int=1)throws{
+  guard let pdf=CGPDFDocument(url as CFURL),pdf.numberOfPages==count,let page=pdf.page(at:index) else{throw Issue("无法读取 AI 中的印刷页面。")}
   let t=page.getBoxRect(.trimBox),b=page.getBoxRect(.bleedBox),pt=Self.pointsPerMM
   let margins=[t.minX-b.minX,t.minY-b.minY,b.maxX-t.maxX,b.maxY-t.maxY]
   guard abs(t.width/pt-widthMM)<0.01,abs(t.height/pt-heightMM)<0.01,margins.allSatisfy({abs($0/pt-Self.bleedMM)<0.01}) else{throw Issue("印刷检查未通过。请核对 AI 文档的画板尺寸和四边出血。")}
@@ -83,13 +95,27 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
  }
  d.removeValue(forKey:"printPlan")
  let plan=PrintPlan(input)
- if printMode ?? (plan?.standard != nil) {
+ if printMode ?? (input.map{pages($0).allSatisfy{PrintPlan($0)?.standard != nil}} ?? false) {
   guard let plan=plan else{throw Issue("画框太小，扣除出血后画板不足 1 mm。")}
   d["printPlan"]=plan.settings
  }
  let j=Job(dir:dir,incoming:input != nil,destination:destination)
  try fm.createDirectory(at:dir,withIntermediateDirectories:false)
- var count=0,proof:ProofLayout?
+ var count=0,proof:ProofLayout?,proofBytes:Data?,proofWidth=0.0
+ let assets=d.removeValue(forKey:"assets") as? [Obj] ?? []
+ var assetKeys=[Int:String]()
+ func materialize(_ index:Int)throws->String{
+  if let k=assetKeys[index]{return k}
+  guard assets.indices.contains(index),let encoded=assets[index]["data"] as? String,let data=Data(base64Encoded:encoded),
+        data.starts(with:[137,80,78,71,13,10,26,10]) || data.starts(with:[255,216,255]),
+        let src=CGImageSourceCreateWithData(data as CFData,nil),CGImageSourceGetCount(src)==1,
+        let props=CGImageSourceCopyPropertiesAtIndex(src,0,nil) as? [CFString:Any],
+        let w=props[kCGImagePropertyPixelWidth] as? Int,let h=props[kCGImagePropertyPixelHeight] as? Int,
+        w==assets[index]["w"] as? Int,h==assets[index]["h"] as? Int,min(w,h)>0,max(w,h)<=32768,w*h<=260_000_000
+   else{throw Issue("嵌入原图不完整或像素尺寸不符。")}
+  let key="original-\(index)."+(data.first==137 ? "png":"jpg")
+  try data.write(to:dir.child(key));assetKeys[index]=key;return key
+ }
  var revised=[String]()
  func node(_ obj:Obj,depth:Int)throws->Obj{
   var a=obj
@@ -98,6 +124,7 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
   for k in ["x","y","w","h","alpha"]{guard let v=(a[k] as? NSNumber)?.doubleValue,abs(v)<=1000000 else{ throw Issue("图层位置无效。") }}
   for k in ["asset","fallbackAsset","native"]{a.removeValue(forKey:k)}
   if let clip=a["clip"] as? Obj{
+   a["clip"]=try clipGeometry(clip)
    for key in ["x","y","w","h","radius"] {
     guard let v=clip[key] as? Double,abs(v)<1000000,!(["w","h"].contains(key) && v<=0) else{throw Issue("无效的裁切边界。")}
    }
@@ -111,15 +138,19 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
     if norm(actual) != norm(value){a.removeValue(forKey:"rows");revised.append("忽略不完整的分行记录，按完整文字导入。")}
    }
   }
+  if kind=="text",a["rows"]==nil,proof==nil,let bytes=proofBytes{proof=ProofLayout(bytes,proofWidth)}
   if kind=="text",a["rows"]==nil,let rows=proof?.recover(a){
    a["rows"]=rows
    revised.append(String((a["name"] as? String ?? "文字").prefix(35))+" · 根据原稿还原 \(rows.count) 行可编辑文字")
   }
-  if kind=="text"{ addGradientSamples(&a) }
+  if kind=="text"{ addGradientSamples(&a);try composeStory(&a) }
   if kind=="group"{
    guard let children=a["kids"] as? [Obj] else{throw Issue("图层组缺少内容。")}
    a["kids"]=try children.map{try node($0,depth:depth+1)}
   }else if kind=="bitmap"{
+   if let index=a.removeValue(forKey:"imageIndex") as? Int{
+    a["asset"]=try materialize(index);a.removeValue(forKey:"data");return a
+   }
    let key="layer-\(count).png";try pngData(a.removeValue(forKey:"data")).write(to:dir.child(key));a["asset"]=key
   }else if kind=="svg"{
    guard let xml=a.removeValue(forKey:"xml") as? String else{throw Issue("缺少矢量数据。")}
@@ -136,18 +167,42 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
   return a
  }
  if let o=input{
-  guard o["source"] as? String=="figma",let kids=o["kids"] as? [Obj] else{throw Issue("该文件来自 AI，请从 Figma 插件导入。")}
-  let raw=try pngData(d["ref"]);proof=ProofLayout(raw,o["w"] as? Double ?? 1)
-  d["kids"]=try kids.map{try node($0,depth:0)}
-  d["notes"]=(d["notes"] as? [String] ?? []).filter{!$0.contains("矢量交由 AI 的 SVG 引擎解释")}+revised
+  guard o["source"] as? String=="figma" else{throw Issue("该文件来自 AI，请从 Figma 插件导入。")}
+  try validateBoards(o)
+  let all=pages(o),printJob=d["printPlan"] != nil
+  var prepared=[Obj](),records=[String](),nLive=0,nTotal=0,hasCounts=true
+  for (i,b) in all.enumerated(){
+   let raw=try pngData(b["ref"])
+   proof=nil;proofBytes=raw;proofWidth=b["w"] as! Double
+   let key=i==0 ? "source.png":"source-\(i).png"
+   try raw.write(to:dir.child(key))
+   var page:Obj=["name":b["name"] as? String ?? "Artboard","w":proofWidth,"h":b["h"]!,"ref":true,
+                 "kids":try (b["kids"] as! [Obj]).map{try node($0,depth:0)}]
+   if let live=b["liveText"] as? Int,let total=b["sourceText"] as? Int,(0...10000).contains(live),(0...10000).contains(total){nLive+=live;nTotal+=total}else{hasCounts=false}
+   if printJob{
+    guard let p=PrintPlan(b) else{throw Issue("第 \(i+1) 个画板不符合出血尺寸。")}
+    page["printPlan"]=p.settings
+   }
+   if all.count>1{records.append("画板 \(i+1) · "+(page["name"] as! String))}
+   records += (b["notes"] as? [String] ?? []).filter{!$0.contains("矢量交由 AI 的 SVG 引擎解释") && !$0.contains("拆为可编辑文字行")}
+   prepared.append(page)
+  }
+  if prepared.count>1{
+   d["boards"]=prepared;d.removeValue(forKey:"kids");d["w"]=prepared[0]["w"];d["h"]=prepared[0]["h"]
+   if hasCounts{d["liveText"]=nLive;d["sourceText"]=nTotal}else{d.removeValue(forKey:"liveText");d.removeValue(forKey:"sourceText")}
+  }else{
+   d.removeValue(forKey:"boards");d["kids"]=prepared[0]["kids"];d["w"]=prepared[0]["w"];d["h"]=prepared[0]["h"]
+  }
+  d["ref"]=true;d.removeValue(forKey:"handoff")
+  d["notes"]=records+revised+["内嵌原图 \(assetKeys.count) 张（已去重）"]
   if let plan=plan,d["printPlan"] != nil {
    let blank=template.deletingLastPathComponent().child("Bleed3.ai")
    let folder=dir.child("Assets")
    try fm.createDirectory(at:folder,withIntermediateDirectories:false)
    try fm.copyItem(at:blank,to:folder.child("Bleed3.ai"))
-   d["notes"]=(d["notes"] as? [String] ?? [])+["成品 "+plan.description+" · 原稿已含四边各 3 mm 出血 · 10 px/mm"]
+   d["notes"]=(d["notes"] as? [String] ?? [])+[(all.count>1 ? "首个画板成品 ":"成品 ")+plan.description+" · 原稿已含四边各 3 mm 出血 · 10 px/mm"]
   }
-  try raw.write(to:dir.child("source.png"));d["ref"]=true
+
  }
  var data=String(decoding:try JSONSerialization.data(withJSONObject:d,options:[.withoutEscapingSlashes]),as:UTF8.self)
  data=data.replacingOccurrences(of:"\u{2028}",with:"\\u2028").replacingOccurrences(of:"\u{2029}",with:"\\u2029")
@@ -171,7 +226,26 @@ func compare(_ a:URL,_ b:URL)throws ->Difference{
  func bitmap(_ u:URL)throws->CGImage{
   guard let s=CGImageSourceCreateWithURL(u as CFURL,nil),let img=CGImageSourceCreateImageAtIndex(s,0,nil)else{throw Issue("无法读取 PNG 校样。")};return img
  }
- let x=try bitmap(a),y=try bitmap(b),w=x.width,h=x.height
+ return try compareImages(bitmap(a),bitmap(b))
+}
+func renderPage(_ ai:URL,_ index:Int,reference:Data)throws ->(NSImage,Difference){
+ guard let pdf=CGPDFDocument(ai as CFURL),let page=pdf.page(at:index+1),
+       let src=CGImageSourceCreateWithData(reference as CFData,nil),
+       let original=CGImageSourceCreateImageAtIndex(src,0,nil),original.width*original.height<=20_000_000,
+       let ctx=CGContext(data:nil,width:original.width,height:original.height,bitsPerComponent:8,bytesPerRow:0,space:CGColorSpace(name:CGColorSpace.sRGB)!,bitmapInfo:CGImageAlphaInfo.premultipliedLast.rawValue)
+ else{throw Issue("无法读取 AI 的兼容页面校样。")}
+ let rect=CGRect(x:0,y:0,width:original.width,height:original.height)
+ ctx.clear(rect);ctx.interpolationQuality = .high
+ let box=page.getBoxRect(.bleedBox)
+ guard box.width>0,box.height>0,page.rotationAngle==0 else{throw Issue("画板范围异常，请在 Illustrator 中检查。")}
+ ctx.scaleBy(x:rect.width/box.width,y:rect.height/box.height)
+ ctx.translateBy(x:-box.minX,y:-box.minY)
+ ctx.drawPDFPage(page)
+ guard let im=ctx.makeImage() else{throw Issue("无法绘制 AI 校样。")}
+ return (NSImage(cgImage:im,size:rect.size),try compareImages(original,im))
+}
+func compareImages(_ x:CGImage,_ y:CGImage)throws->Difference{
+ let w=x.width,h=x.height
  guard w==y.width && h==y.height && w*h<=20000000 else{throw Issue("校样像素尺寸不同或过大，不能逐像素比较。")}
  let rgb=CGColorSpace(name:CGColorSpace.sRGB)!
  func values(_ im:CGImage)->[UInt8]{

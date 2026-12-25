@@ -8,9 +8,12 @@
 <key>CFBundleName</key><string>LayerPort</string>
 <key>CFBundleIconFile</key><string>LayerPort.icns</string>
 <key>LSMinimumSystemVersion</key><string>13.0</string>
-<key>CFBundleShortVersionString</key><string>0.6.0</string>
-<key>CFBundleVersion</key><string>6</string>
+<key>CFBundleShortVersionString</key><string>0.7.0</string>
+<key>CFBundleVersion</key><string>7</string>
 <key>NSAppleEventsUsageDescription</key><string>LayerPort 需要通过 Illustrator 读写当前画板，生成 AI 或 Figma 交换文件。</string>
 <key>NSHighResolutionCapable</key><true/>
+<key>CFBundleURLTypes</key><array><dict><key>CFBundleURLName</key><string>studio.ning.layerport.receive</string><key>CFBundleURLSchemes</key><array><string>layerport</string></array></dict></array>
+<key>NSDesktopFolderUsageDescription</key><string>自动接收你从 Figma 保存到桌面的新 .layerport 文件。</string>
+<key>NSDownloadsFolderUsageDescription</key><string>自动接收你从 Figma 保存到下载文件夹的新 .layerport 文件。</string>
 <key>CFBundleDocumentTypes</key><array><dict><key>CFBundleTypeName</key><string>LayerPort Design</string><key>CFBundleTypeRole</key><string>Viewer</string><key>LSHandlerRank</key><string>Owner</string><key>CFBundleTypeExtensions</key><array><string>layerport</string></array></dict></array>
 </dict></plist>

@@ -12,3 +12,5 @@ swiftc -sdk "$SDK" -target arm64-apple-macosx13.0 -module-cache-path /tmp/LPswif
 build/regression
 swiftc -sdk "$SDK" -target arm64-apple-macosx13.0 -module-cache-path /tmp/LPswiftcache src/{Engine,Vector,Layout,Delivery}.swift tests/DeliveryTest.swift -o build/delivery-test
 build/delivery-test
+swiftc -sdk "$SDK" -target arm64-apple-macosx13.0 -module-cache-path /tmp/LPswiftcache src/{Engine,Vector,Layout,Handoff}.swift tests/Versions.swift -o build/version-test
+build/version-test

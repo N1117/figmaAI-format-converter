@@ -3,14 +3,61 @@
 *{box-sizing:border-box}body{font:12px/1.55 Inter,-apple-system,sans-serif;color:var(--figma-color-text,#242237);margin:22px}h1{font-size:22px;letter-spacing:-1px;margin:0}i{font-style:normal;color:#846aff}p{opacity:.74;margin:6px 0 14px}button,a{padding:11px;border:0;display:block;width:100%;background:#6547ea;color:white;border-radius:9px;font:600 13px -apple-system,sans-serif;text-align:center;cursor:pointer;text-decoration:none;margin-bottom:9px}button:disabled{opacity:.45}#load{background:#eeeaff;color:#5337c8}#status{margin:14px 0 8px;overflow-wrap:anywhere}#notes{white-space:pre-wrap;max-height:80px;overflow:auto;font-size:11px;opacity:.8}#view{display:flex;gap:6px;margin-top:10px}img{object-fit:contain;width:48%;height:84px;background:#ddd}a{background:#127359} [hidden]{display:none!important}
 </style>
 <style>#choices{max-height:157px;overflow:auto}#choices button{background:var(--figma-color-bg-secondary,#f3f2fc);color:inherit;text-align:left;overflow-wrap:anywhere;padding:8px 10px}#near{background:transparent;color:var(--figma-color-text-brand,#7358db);padding:2px 0 5px;font-size:12px}#notes{max-height:110px}</style>
-<h1><i>◩</i> LayerPort <small style="font-size:11px;letter-spacing:0;opacity:.65">0.6</small></h1><p>保留文字和圆角裁切。印刷尺寸在 Mac 端确认。</p>
-<button id="save">导出选区 → Mac</button><button id="load">从 Illustrator 导入</button><input id="file" type="file" accept=".layerport,.json" hidden>
+<style>
+body{margin:16px 20px} h1{display:flex;align-items:center;gap:6px}small{font-size:11px;letter-spacing:0;opacity:.6}
+section{background:var(--figma-color-bg-secondary,#f4f3fa);padding:10px 12px;border-radius:10px;margin-bottom:14px}label{display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer;font-weight:550}
+input{accent-color:#6948e9;margin:0} .caption{font-size:11px;opacity:.72;padding-left:20px;margin:0 0 3px}#status{margin-top:6px}#notes{max-height:76px}#choices{max-height:107px}#choices label{overflow-wrap:anywhere}
+</style>
+<h1><i>◩</i> LayerPort <small>0.7</small></h1>
+<p>每个文字图层保留一个文本框，印刷出血在 Mac 端确认。</p>
+<section>
+<label><input type="checkbox" id="multi">多画板合并为一份 AI</label>
+<div class="caption">多选画框，或在下方从当前视野勾选。</div>
+<label><input type="checkbox" checked id="original">保留原图像素和剪贴蒙版</label>
+<label><input type="checkbox" checked id="auto">保存后切换到 LayerPort</label>
+<div class="caption">请先打开一次 Mac 版。保存到桌面或下载文件夹。</div>
+</section>
+<button id="save">导出选区 → Mac</button>
 <button id="near">从当前视野选择画框</button><div id="choices"></div>
-<div id="status">离线转换 · 不上传设计文件</div><a id="link" hidden>下载转换文件</a><div id="notes"></div><div id="view"></div>
+<button id="load">从 Illustrator 导入</button><input id="file" type="file" accept=".layerport,.json" hidden>
+<div id="status">本机处理 · 不上传设计文件</div><a id="link" hidden>保存 .layerport</a><div id="notes"></div><div id="view"></div>
 <script>
 const el=id=>document.getElementById(id),send=m=>parent.postMessage({pluginMessage:m},'*');
 function busy(b){el('save').disabled=el('load').disabled=el('near').disabled=b;if(b){el('choices').replaceChildren();el('link').hidden=true;el('view').replaceChildren();el('notes').innerText='';el('status').textContent='处理中…'}}
-el('save').onclick=()=>{busy(true);send({action:'save'})};
+const multi=el('multi'),original=el('original'),auto=el('auto');
+function start(id){
+ const ids=Array.from(el('choices').querySelectorAll('input:checked')).map(k=>k.value);
+ if(!id&&el('choices').querySelector('input')&&!ids.length){el('status').textContent='请先勾选画框。';return}
+ busy(true);send({action:'save',multi:multi.checked,original:original.checked,id,ids:ids.length?ids:undefined});
+}
+function refresh(){el('choices').replaceChildren();el('save').textContent=multi.checked?'导出多个画板 → Mac':'导出选区 → Mac'}
+multi.onchange=refresh;
+el('save').onclick=()=>start();
+let last=null,token=null;
+function buildFile(){
+ if(!last)return;
+ const a=el('link');
+ if(a.href)URL.revokeObjectURL(a.href);
+ const bytes=crypto.getRandomValues(new Uint8Array(16));
+ token=auto.checked?'lp7-'+Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''):null;
+ const doc=Object.assign(token?{handoff:token,created:Date.now()}:{},last);
+ const originals=doc.assets;
+ delete doc.assets;
+ const pieces=[JSON.stringify(doc).slice(0,-1)];
+ if(originals){
+  pieces.push(',"assets":[');
+  originals.forEach((im,i)=>{if(i)pieces.push(',');pieces.push(JSON.stringify(im))});
+  pieces.push(']');
+ }
+ pieces.push('}');
+ const blob=new Blob(pieces,{type:'application/octet-stream'});
+ if(blob.size>=600000000){a.hidden=true;el('status').textContent='超过 600 MB，请减少画板数或关闭原图选项。';return}
+ a.href=URL.createObjectURL(blob);
+ a.download=(last.name.replace(/[\\/:*?"<>|]/g,'-').slice(0,75)||'Figma')+'.layerport';a.hidden=false;
+ a.textContent=auto.checked?'保存文件并打开 LayerPort':'保存 .layerport';
+}
+auto.onchange=()=>{if(!el('link').hidden)buildFile()};
+el('link').onclick=()=>{if(token){const ticket=token;el('status').textContent='保存到桌面或下载文件夹后会自动接收。若 Mac 拦截唤起，请先打开 LayerPort。';setTimeout(()=>send({action:'wake',token:ticket}),350)}};
 el('near').onclick=()=>{busy(true);send({action:'nearby'})};
 el('load').onclick=()=>el('file').click();
 el('file').onchange=async e=>{const f=e.target.files[0];if(!f)return;busy(true);try{send({action:'load',doc:JSON.parse((await f.text()).replace(/^\uFEFF/,''))})}catch(_){el('status').textContent='无法读取，请选择 .layerport 文件。';busy(false)}e.target.value=''};
@@ -18,15 +65,18 @@ onmessage=e=>{
  const m=e.data.pluginMessage;if(!m)return;
  if(m.status)el('status').textContent=m.status;
  if(m.options){
-  busy(false);el('status').textContent='点画框名称直接导出，原稿保持不变。';
-  for(const a of m.options){const b=document.createElement('button');b.textContent=a.name+'  ·  '+a.w+' × '+a.h;b.onclick=()=>{busy(true);send({action:'save',id:a.id})};el('choices').appendChild(b)}
+  busy(false);el('status').textContent=multi.checked?'勾选画框后点「导出多个画板」。':'点画框名称直接导出，原稿保持不变。';
+  for(const a of m.options){
+   const b=document.createElement(multi.checked?'label':'button');
+   if(multi.checked){const c=document.createElement('input');c.type='checkbox';c.value=a.id;b.appendChild(c)}else b.onclick=()=>start(a.id);
+   b.appendChild(document.createTextNode(a.name+'  ·  '+a.w+' × '+a.h));el('choices').appendChild(b)
+  }
  }
  if(m.error){el('status').textContent=m.error;busy(false)}
  if(m.doc){
-  busy(false);const a=el('link');if(a.href)URL.revokeObjectURL(a.href);
-  a.href=URL.createObjectURL(new Blob([JSON.stringify(m.doc)],{type:'application/octet-stream'}));
-  a.download=(m.doc.name.replace(/[\\/:*?"<>|]/g,'-')||'Figma')+'.layerport';a.hidden=false;
-  el('status').textContent=m.doc.name+' · '+m.doc.liveText+'/'+m.doc.sourceText+' 层文字可编辑，下载后用 Mac 版 0.6 打开';el('notes').innerText=m.doc.notes.join('\n');
+  busy(false);last=m.doc;
+  el('status').textContent=(last.boards||[last]).length+' 个画板 · 文字 '+last.liveText+'/'+last.sourceText+' 层 · 原图 '+last.originals+' 处 · 读取 '+(last.exportMs/1000).toFixed(1)+' 秒';
+  el('notes').innerText=last.notes.join('\n');buildFile();
  }
  if(m.preview){
   busy(false);el('notes').innerText=m.notes.join('\n');

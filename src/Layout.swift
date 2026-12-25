@@ -138,3 +138,48 @@ func addGradientSamples(_ node:inout Obj){
  }
  if !samples.isEmpty{node["samples"]=samples}
 }
+
+// Preserve the source text node as one editable Illustrator story. Figma's
+// SVG fragments and style runs are indexed in UTF-16, including stripped spaces.
+func composeStory(_ a:inout Obj) throws {
+ guard let rows=a["rows"] as? [Obj],rows.count>1,
+       let source=a["value"] as? String, let runs=a["runs"] as? [Obj] else{return}
+ let ns=source as NSString, samples=a["samples"] as? Obj
+ var newSamples=Obj(),parts=[String](),spans=[Obj](),dest=0,lastEnd=0,previousY=0.0
+ var lastRun = -1
+ for (i,q) in rows.enumerated(){
+  guard let value=q["value"] as? String,let y=q["y"] as? Double,let x=q["x"] as? Double,abs(x)<1e6,abs(y)<1e6 else{return}
+  let start=(q["start"] as? Int) ?? ns.range(of:value,options:[],range:NSRange(location:lastEnd,length:ns.length-lastEnd)).location
+  guard start>=lastEnd,start<=ns.length,value.utf16.count<=ns.length-start,
+        ns.substring(with:NSRange(location:start,length:value.utf16.count))==value else{return}
+  let rawEnd=start+value.utf16.count
+  let line=value.replacingOccurrences(of:"[ \\t\\r\\n]+$",with:"",options:.regularExpression)
+  let length=line.utf16.count,dy=y-previousY
+  guard length>0,i==0 || dy>0 else{return}
+  if i>0{dest+=1}
+  let begin=dest
+  for (index,run) in runs.enumerated(){
+   let lo=max(start,run["start"] as? Int ?? 0),hi=min(start+length,run["end"] as? Int ?? 0)
+   if hi<=lo{continue}
+   var r=run
+   if i>0{r["leading"]=dy}
+   else if let next=rows[1]["y"] as? Double,next>y{r["leading"]=next-y}
+   let leading=r["leading"] as? Double ?? 0
+   if index==lastRun,let last=spans.last,abs((last["leading"] as? Double ?? 0)-leading)<0.02{
+    spans[spans.count-1]["end"]=begin+hi-start
+   }else{
+    r["start"]=begin+lo-start;r["end"]=begin+hi-start;spans.append(r)
+   }
+   lastRun=index
+  }
+  if let samples=samples{
+   for j in 0..<length{if let c=samples[String(j+start)]{newSamples[String(j+dest)]=c}}
+  }
+  parts.append(line);dest+=length;lastEnd=rawEnd;previousY=y
+ }
+ guard !spans.isEmpty else{return}
+ let text=parts.joined(separator:"\r")
+ guard text.filter({!$0.isWhitespace})==source.filter({!$0.isWhitespace}) else{return}
+ a["value"]=text;a["runs"]=spans;a["joined"]=true
+ if samples != nil{a["samples"]=newSamples}
+}

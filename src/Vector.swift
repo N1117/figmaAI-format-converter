@@ -110,3 +110,26 @@ func vectorSpec(_ xml:String)->Obj?{
  }
  return obj["fill"] != nil || obj["stroke"] != nil ? obj:nil
 }
+
+func clipGeometry(_ clip:Obj)throws ->Obj {
+ var c=clip
+ c.removeValue(forKey:"parts")
+ guard let path=c.removeValue(forKey:"path") as? String else{return c}
+ guard let m=c.removeValue(forKey:"matrix") as? [Double],m.count==6,m.allSatisfy({abs($0)<1e6}) else{throw Issue("缺少蒙版坐标。")}
+ var reader=try BezierReader(path)
+ let parts=try reader.parse()
+ guard !parts.isEmpty,parts.count<=512 else{throw Issue("蒙版路径数量异常。")}
+ c["parts"]=try parts.map{p -> [[Double]] in
+  guard let knots=p["knots"] as? [[Double]] else{throw Issue("蒙版路径不完整。")}
+  return try knots.map{k in
+   var r=[Double]()
+   for i in [0,2,4]{
+    let x=k[i],y=k[i+1]
+    r.append(m[0]*x+m[1]*y+m[2]);r.append(m[3]*x+m[4]*y+m[5])
+   }
+   guard r.allSatisfy({abs($0)<1e6}) else{throw Issue("蒙版坐标超出范围。")}
+   return r
+  }
+ }
+ return c
+}

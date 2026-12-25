@@ -3,6 +3,7 @@
  var base=File($.fileName).parent;
  var setup=/*CONFIG*/null;
  if(!setup)throw Error("Missing LayerPort configuration");
+ var startedAt=new Date().getTime();
  var notes=[],W=setup.w,H=setup.h,old=app.userInteractionLevel,cs=app.coordinateSystem;
  var plan=setup.printPlan,scale=plan?plan.scale:1,bleed=plan?plan.bleed:0,proofScale=setup.source==='figma'?Math.min(1,4096/Math.max(W,H))/scale:1;
  var importedText=0,clipCount=0,joined=0,verified=0;
@@ -48,16 +49,30 @@
  function col(c){var p=new RGBColor();p.red=c[0];p.green=c[1];p.blue=c[2];return p}
  var fonts={},miss={},typefaces={};
  function key(k){return String(k).toLowerCase().replace(/[\s_-]/g,'')}
+ var fontList=null,byName={},byFamily={};
  function findFont(r){
-  var k=key(r.family+r.style),i,f,partial=null;
+  var k='f'+key(r.family+r.style),i,f,all=app.textFonts,plain=r.family.replace(/\s/g,''),suffix=r.style.replace(/\s/g,'');
   if(fonts[k])return fonts[k];
-  for(i=0;i<app.textFonts.length;i++){
-   f=app.textFonts[i];
-   if(key(f.family+f.style)===k||key(f.name)===k)return fonts[k]=f;
-   if(!partial&&key(f.family)===key(r.family))partial=f;
+  var candidates=[plain+'-'+suffix,plain+suffix];
+  if(suffix==='Regular')candidates.push(plain,plain+'-Regular');
+  for(i=0;i<candidates.length;i++)try{
+   f=all.getByName(candidates[i]);
+   if('f'+key(f.family+f.style)===k||'f'+key(f.name)===k)return fonts[k]=f;
+  }catch(_){}
+  // Resolve unusual PostScript names in a single table scan across all artboards.
+  if(!fontList){
+   fontList=all.length;
+   for(i=0;i<fontList;i++){
+    f=all[i];
+    var family='f'+key(f.family),name='f'+key(f.name),styleKey=family+key(f.style);
+    if(!byFamily[family])byFamily[family]=f;
+    if(!byName[name])byName[name]=f;
+    if(!byName[styleKey])byName[styleKey]=f;
+   }
   }
+  if(byName[k])return fonts[k]=byName[k];
   if(!miss[k]){notes.push('字体替换 · '+r.family+' '+r.style);miss[k]=true}
-  return fonts[k]=partial||app.textFonts[0];
+  return fonts[k]=byFamily['f'+key(r.family)]||all[0];
  }
  function style(a,r){
   var font=findFont(r);
@@ -67,51 +82,60 @@
  }
  var dst,L,T,skipped=[],nativeCount=0,svgCount=0;
  function label(z){return String(z.name||z.kind).slice(0,128)}
- function textLine(parent,z,value,x,y,row){
-  var rr=z.runs,off=row&&row.start!=null?row.start:0,i,j,r,first=0;
-  while(first+1<rr.length&&rr[first].end<=off)first++;
-  var tf=parent.textFrames.pointText([L+x,T-y]);
-  tf.contents=value.replace(/\n/g,'\r');tf.name=String(value).slice(0,96);
-  style(tf.textRange.characterAttributes,rr[first]);
-  for(i=first+1;i<rr.length;i++){
-   r=rr[i];if(r.start>=off+value.length)break;
-   for(j=Math.max(r.start-off,0);j<Math.min(r.end-off,tf.characters.length);j++)style(tf.characters[j].characterAttributes,r);
+ function story(parent,z){
+  var first=z.rows&&z.rows.length?z.rows[0]:null;
+  var x=L+z.x+(first?first.x:0),y=T-z.y-(first?first.y:0);
+  var value=String(z.value).replace(/\r\n|\n/g,'\r');
+  if(first&&z.joined&&(z.align==='CENTER'||z.align==='RIGHT'))x=L+z.x+z.w*(z.align==='CENTER'?0.5:1);
+  var tf=parent.textFrames.pointText([x,y]),rr=z.runs,i,r,range,at,end,j;
+  tf.contents=value;tf.name=label(z);var n=tf.characters.length;
+  style(tf.textRange.characterAttributes,rr[0]);
+  // Illustrator versions differ in how non-BMP characters are counted.
+  var compactChars=n!==value.length;
+  function idx(pos){return compactChars?value.slice(0,pos).replace(/[\ud800-\udbff][\udc00-\udfff]/g,'_').length:pos}
+  for(i=1;i<rr.length;i++){
+   r=rr[i];at=idx(r.start);end=Math.min(n,idx(r.end));if(at>=end)continue;
+   try{
+    range=tf.textRange;range.start=at;range.end=end;
+    if(range.length!==end-at)throw Error('range');
+    style(range.characterAttributes,r);
+   }catch(_){for(j=at;j<end;j++)style(tf.characters[j].characterAttributes,r)}
   }
-  if(z.samples){
-   for(j=0;j<tf.characters.length;j++)if(z.samples[String(j+off)])tf.characters[j].characterAttributes.fillColor=col(z.samples[String(j+off)]);
-  }
+  if(z.samples)for(j in z.samples)if(z.samples.hasOwnProperty(j)&&idx(+j)<n)tf.characters[idx(+j)].characterAttributes.fillColor=col(z.samples[j]);
   if(z.stroke&&z.weight){tf.textRange.characterAttributes.strokeColor=col(z.stroke);tf.textRange.characterAttributes.strokeWeight=z.weight}
-  if(row&&row.leading){
-   tf.textRange.characterAttributes.autoLeading=false;
-   tf.textRange.characterAttributes.leading=row.leading;
-   tf.textRange.paragraphAttributes.spaceBefore=0;tf.textRange.paragraphAttributes.spaceAfter=0;
+  var pa=tf.textRange.paragraphAttributes;
+  pa.spaceBefore=0;pa.spaceAfter=0;
+  if(z.joined)joined++;
+  if((!first||z.joined)&&(z.align==='CENTER'||z.align==='RIGHT')){
+   pa.justification=z.align==='CENTER'?Justification.CENTER:Justification.RIGHT;
   }
-  if(!row){
-   if(z.align==='CENTER')tf.paragraphs[0].paragraphAttributes.justification=Justification.CENTER;
-   if(z.align==='RIGHT')tf.paragraphs[0].paragraphAttributes.justification=Justification.RIGHT;
-   tf.left=L+z.x;tf.top=T-z.y;
-  }
-  tf.opacity=100*z.alpha*(rr[first].fill.length>3?rr[first].fill[3]:1);
+  if(!first){tf.left=L+z.x;tf.top=T-z.y}
+  tf.opacity=100*z.alpha*(rr[0].fill.length>3?rr[0].fill[3]:1);
+  if(tf.contents.replace(/\s/g,'')!==value.replace(/\s/g,''))throw Error('文字内容不完整');
   return tf;
- }
- // A single multiline live type object when style, line start and leading agree.
- function paragraph(z){
-  var a=z.rows,i,step,lines=[];
-  if(!a||a.length<2||z.runs.length!==1||z.samples)return false;
-  step=(a[a.length-1].y-a[0].y)/(a.length-1);
-  if(!(step>0))return false;
-  for(i=0;i<a.length;i++){
-   if(Math.abs(a[i].x-a[0].x)>0.45*scale||Math.abs(a[i].y-a[0].y-i*step)>0.35*scale)return false;
-   lines.push(a[i].value.replace(/[ \t]+$/g,''));
-  }
-  return {value:lines.join('\r'),x:a[0].x,y:a[0].y,start:a[0].start||0,leading:step};
  }
  function makeClip(g,c){
   var left=L+c.x,top=T-c.y,w=c.w,h=c.h,rad=Math.max(0,Math.min(w/2,h/2,c.radius||0)),p;
+  if(c.parts){
+   var root=c.parts.length===1?g.pathItems.add():g.compoundPathItems.add();
+   for(var i=0;i<c.parts.length;i++){
+    var a=c.parts[i],path=c.parts.length===1?root:root.pathItems.add(),pts=[],j,k;
+    for(j=0;j<a.length;j++){k=a[j];pts.push([L+k[0]*scale,T-k[1]*scale])}
+    path.setEntirePath(pts);path.closed=true;
+    for(j=0;j<a.length;j++){
+     k=a[j];
+     if(k[0]!==k[2]||k[1]!==k[3])path.pathPoints[j].leftDirection=[L+k[2]*scale,T-k[3]*scale];
+     if(k[0]!==k[4]||k[1]!==k[5])path.pathPoints[j].rightDirection=[L+k[4]*scale,T-k[5]*scale];
+    }
+   }
+   p=c.parts.length===1?root:root.pathItems[0];p.evenodd=!!c.even;
+   p.stroked=false;p.filled=false;root.name='LayerPort · 矢量蒙版';
+   root.zOrder(ZOrderMethod.BRINGTOFRONT);p.clipping=true;g.clipped=true;clipCount++;return;
+  }
   if(c.ellipse)p=g.pathItems.ellipse(top,left,w,h);
   else if(rad>0)p=g.pathItems.roundedRectangle(top,left,w,h,rad,rad);
   else p=g.pathItems.rectangle(top,left,w,h);
-  p.name='LayerPort · 裁切边界';p.filled=false;p.stroked=false;
+  p.name=c.ellipse?'LayerPort · 椭圆蒙版':'LayerPort · 裁切边界';p.filled=false;p.stroked=false;
   p.zOrder(ZOrderMethod.BRINGTOFRONT);p.clipping=true;g.clipped=true;clipCount++;
  }
  function bounds(p,z,x,y){
@@ -179,14 +203,7 @@
    p=parent.groupItems.add();for(i=0;i<z.kids.length;i++)safePut(p,z.kids[i]);
    if(z.clip)makeClip(p,z.clip);
   }else if(z.kind==='text'){
-   var block=paragraph(z);
-   if(block){
-    textLine(parent,z,block.value,z.x+block.x,z.y+block.y,block);joined++;
-   }else if(z.rows&&z.rows.length){
-    g=z.rows.length>1?parent.groupItems.add():parent;
-    for(i=0;i<z.rows.length;i++){r=z.rows[i];if(r.value)textLine(g,z,r.value,z.x+r.x,z.y+r.y,r)}
-    if(g!==parent)g.name=label(z);
-   }else textLine(parent,z,z.value,z.x,z.y,false);
+   story(parent,z);
    if(z.value.replace(/\s/g,''))importedText++;
    return;
   }else if(z.kind==='bitmap'){
@@ -209,6 +226,7 @@
    var c=z.fill||z.stroke;if(c&&c.length>3)z.alpha*=c[3];
   }
   p.name=label(z);p.opacity=100*z.alpha;
+  if(z.kind==='group'&&z.hiddenSource===true)p.hidden=true;
  }
  function checkType(){
   var list=[],i,tf,copy,value;
@@ -235,26 +253,45 @@
    var prior=app.documents.length;
    dst=app.open(blank);
    if(app.documents.length<=prior||dst.pageItems.length||dst.artboards.length!==1||dst.layers.length!==1||dst.documentColorSpace!==DocumentColorSpace.RGB)throw Error('需要未打开的空白 RGB 模板');
-   var q=dst.artboards[0].artboardRect,cx=(q[0]+q[2])/2,cy=(q[1]+q[3])/2;
-   dst.artboards[0].artboardRect=[cx-plan.width/2,cy+plan.height/2,cx+plan.width/2,cy-plan.height/2];
-   W*=scale;H*=scale;
-   for(var k=0;k<setup.kids.length;k++)scaleNode(setup.kids[k]);
   }else dst=app.documents.add(DocumentColorSpace.RGB,W,H);
-  var board=dst.artboards[0].artboardRect;L=board[0]-bleed;T=board[1]+bleed;
-  var proofRect=[L,T,L+W,T-H];
-  if(plan){
-   if(Math.abs(board[2]-board[0]-plan.width)>.01||Math.abs(board[1]-board[3]-plan.height)>.01)throw Error('印刷画板实际尺寸不符');
-   dst.artboards[0].name=String(setup.name||'Artboard').slice(0,80)+' · 3 mm';
-   notes.push('画板 '+((board[2]-board[0])*25.4/72).toFixed(2)+' × '+((board[1]-board[3])*25.4/72).toFixed(2)+' mm · 含出血 '+(W*25.4/72).toFixed(2)+' × '+(H*25.4/72).toFixed(2)+' mm');
+  var openedAt=new Date().getTime();
+  var boards=setup.boards||[setup],N=boards.length;
+  var home=dst.artboards[0].artboardRect,cx=(home[0]+home[2])/2,cy=(home[1]+home[3])/2;
+  var rects=[],cols=1,rowHeight=0,gap=48,spanX=0,spanY=0,totalH=0,yoff=0,ix;
+  // Plan the entire arrangement before creating objects. The origin is at
+  // the outside of the bleed; only the artboard rectangle is inset.
+  for(ix=0;ix<N;ix++){
+   spanX=Math.max(spanX,boards[ix].w*scale);
+   spanY=Math.max(spanY,boards[ix].h*scale);
   }
+  cols=Math.max(1,Math.min(N,Math.ceil(Math.sqrt(N*spanY/spanX)),Math.floor((16000+gap)/(spanX+gap))));
+  var rows=Math.ceil(N/cols);
+  while(rows*spanY+(rows-1)*gap>16000&&cols<N&&(cols+1)*(spanX+gap)-gap<=16000){cols++;rows=Math.ceil(N/cols)}
+  var totalW=cols*(spanX+gap)-gap;totalH=rows*(spanY+gap)-gap;
+  if(totalW>16000||totalH>16000)throw Error('画板组合超过 AI 画布范围，请减少画板或启用印刷尺寸。');
   var layer=dst.layers[0];layer.name='Editable · 可编辑';
-  for(var i=0;i<setup.kids.length;i++){
-   var top=setup.kids[i];
-   if(plan&&top.kind==='group'&&!top.clip&&Math.abs(top.x)<.01&&Math.abs(top.y)<.01&&Math.abs(top.w-W)<.01&&Math.abs(top.h-H)<.01)
-    top.clip={x:0,y:0,w:W,h:H,radius:0};
-   safePut(layer,top);
+  var seen={};
+  for(ix=0;ix<N;ix++){
+   var current=boards[ix];W=current.w*scale;H=current.h*scale;
+   L=cx-totalW/2+(ix%cols)*(spanX+gap);T=cy+totalH/2-Math.floor(ix/cols)*(spanY+gap);
+   var boundsAB=[L+bleed,T-bleed,L+W-bleed,T-H+bleed];
+   var ab=ix?dst.artboards.add(boundsAB):dst.artboards[0];if(!ix)ab.artboardRect=boundsAB;
+   var board=ab.artboardRect,tag=(N>1?(ix+1)+' · ':'')+String(current.name||'Artboard').slice(0,70);
+   ab.name=tag+(plan?' · 3 mm':'');
+   if(Math.abs(board[2]-board[0]-(W-bleed*2))>.01||Math.abs(board[1]-board[3]-(H-bleed*2))>.01)throw Error('画板实际尺寸不符');
+   L=board[0]-bleed;T=board[1]+bleed;
+   rects.push([L,T,L+W,T-H]);
+   notes.push('画板 '+tag+' · '+(plan?((W-bleed*2)*25.4/72).toFixed(2)+' × '+((H-bleed*2)*25.4/72).toFixed(2)+' mm · 四边出血 3 mm':W+' × '+H+' pt'));
+   var parent=layer;if(N>1){parent=layer.groupItems.add();parent.name=tag}
+   for(var i=0;i<current.kids.length;i++){
+    var top=current.kids[i];if(plan)scaleNode(top);
+    if((plan||N>1)&&top.kind==='group'&&!top.clip&&Math.abs(top.x)<.01&&Math.abs(top.y)<.01&&Math.abs(top.w-W)<.01&&Math.abs(top.h-H)<.01)
+     top.clip={x:0,y:0,w:W,h:H,radius:0};
+    safePut(parent,top);
+   }
   }
-  dst.selection=null;
+  dst.artboards.setActiveArtboardIndex(0);dst.selection=null;
+  var populatedAt=new Date().getTime();
   try{checkType()}catch(e){skipped.push('文字校验 · '+e+' ('+e.line+')')}
   if(typeof setup.liveText==='number'&&importedText!==setup.liveText)skipped.push('输入文字层未全部生成');
   notes.push('文字图层 '+importedText+' / '+(typeof setup.sourceText==='number'?setup.sourceText:'未知')+' · 多行文本 '+joined+' · 裁切组 '+clipCount);
@@ -270,9 +307,13 @@
    dst.selection=null;layer.name='Outlined · 文字已转曲';
    notes.push('已转曲 '+originalCount+' 个文本框，剩余原生文字 0');
   }
+  var checkedAt=new Date().getTime();
   if(setup.ref&&!setup.outline){
    var ref=dst.layers.add();ref.name='Reference · 原稿对照';
-   put(ref,{kind:'bitmap',asset:'source.png',w:W,h:H,x:0,y:0,name:'Figma',alpha:1});
+   for(ix=0;ix<N;ix++){
+    L=rects[ix][0];T=rects[ix][1];
+    put(ref,{kind:'bitmap',asset:ix?'source-'+ix+'.png':'source.png',w:boards[ix].w*scale,h:boards[ix].h*scale,x:0,y:0,name:boards[ix].name,alpha:1});
+   }
    dst.selection=null;dst.activeLayer=layer;ref.visible=false;ref.locked=true;
   }
   var opt=new IllustratorSaveOptions();opt.pdfCompatible=true;opt.embedLinkedFiles=true;
@@ -282,9 +323,12 @@
   if(skipped.length){
    target=file('Partial.ai');notes.push('⚠ 未完整转换：'+skipped.join(' / '));
   }
+  var saveStart=new Date().getTime();
   dst.saveAs(target,opt);
+  var saveEnd=new Date().getTime();
   if(!target.exists)throw Error('AI 未写入');
-  try{png(dst,proofRect,'result.png',proofScale)}catch(e){notes.push(String(e))}
+  // The Mac renders the actual saved PDF-compatible pages (including bleed).
+  notes.push('耗时（毫秒）新建 '+(openedAt-startedAt)+' · 重建 '+(populatedAt-openedAt)+' · 文字检查 '+(checkedAt-populatedAt)+' · 对照图 '+(saveStart-checkedAt)+' · 存盘 '+(saveEnd-saveStart));
   notes.push('AI 文本框 '+dst.textFrames.length+' · 路径 '+dst.pathItems.length+' · 位图（含对照层） '+dst.rasterItems.length);
   if(skipped.length)throw Error('有 '+skipped.length+' 个对象未生成，已将其它图层保存为 Partial.ai，请查看转换记录');
  }
@@ -325,8 +369,11 @@
  function clipInfo(group){
   for(var i=0;i<group.pathItems.length;i++){
    var p=group.pathItems[i];
-   if(!p.clipping||p.parent!==group||p.name!=='LayerPort · 裁切边界')continue;
+   if(!p.clipping||p.parent!==group)continue;
    var b=p.geometricBounds,w=b[2]-b[0],h=b[1]-b[3],r=0;
+   if(p.name!=='LayerPort · 裁切边界'){
+    return {x:b[0]-L,y:T-b[1],w:w,h:h,radius:0,path:pathStr(p,b[0],b[1]),even:p.evenodd};
+   }
    if(p.pathPoints.length===8){
     r=Math.min(w,h)/2;
     for(var j=0;j<8;j++){
@@ -335,6 +382,13 @@
     }
    }
    return {x:b[0]-L,y:T-b[1],w:w,h:h,radius:r};
+  }
+  for(i=0;i<group.compoundPathItems.length;i++){
+   var item=group.compoundPathItems[i];
+   if(item.parent!==group||!item.pathItems.length||!item.pathItems[0].clipping)continue;
+   var box=item.geometricBounds,maskData='';
+   for(var k=0;k<item.pathItems.length;k++)maskData+=pathStr(item.pathItems[k],box[0],box[1]);
+   return {x:box[0]-L,y:T-box[1],w:box[2]-box[0],h:box[1]-box[3],radius:0,path:maskData,even:item.pathItems[0].evenodd};
   }
   return null;
  }
@@ -384,6 +438,7 @@
   var list=[],items=parent.pageItems,i,v,a,b;
   for(i=items.length-1;i>=0;i--){
    a=items[i];if(a.parent!==parent||a.hidden||(a.typename==='PathItem'&&a.clipping))continue;
+   if(a.typename==='CompoundPathItem'&&a.pathItems.length&&a.pathItems[0].clipping)continue;
    b=a.visibleBounds;if(b[2]<L||b[0]>L+W||b[1]<T-H||b[3]>T)continue;
    v=readItem(a);if(v)list.push(v);
   }
@@ -429,6 +484,7 @@
   if(setup.source==='figma')importDoc();else exportDoc();
  }catch(err){result='ERROR · '+err+' ('+err.line+')'}
  finally{app.userInteractionLevel=old;app.coordinateSystem=cs}
+ notes.push('Illustrator 用时 '+((new Date().getTime()-startedAt)/1000).toFixed(2)+' s');
  write(file('report.txt'),[result].concat(setup.notes||[]).concat(notes).join('\n'));
  if(result!=='OK')alert('LayerPort\n'+result);
  return result;

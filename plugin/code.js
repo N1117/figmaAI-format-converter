@@ -3,7 +3,72 @@ const info = s => figma.ui.postMessage({status:s});
 const rgb = c => [c.r,c.g,c.b].map(x=>Math.round(x*255));
 const visible = a => Array.isArray(a) ? a.filter(p=>p.visible!==false) : [];
 const b64 = data => figma.base64Encode(data);
-const png = (node,k,abs) => node.exportAsync({format:'PNG',useAbsoluteBounds:abs,constraint:{type:'SCALE',value:k}});
+// Bound Figma render work independently of tree depth. Promise.all returns
+// objects in document order even if the underlying renders finish out of order.
+let active=0;
+const jobs=[];
+function render(task){
+ return new Promise((ok,fail)=>{
+  function start(){
+   active++;
+   function next(){active--;if(jobs.length)jobs.shift()()}
+   Promise.resolve().then(task).then(v=>{next();ok(v)},e=>{next();fail(e)});
+  }
+  if(active<4)start();else jobs.push(start);
+ });
+}
+const png = (node,k,abs) => render(()=>node.exportAsync({format:'PNG',useAbsoluteBounds:abs,constraint:{type:'SCALE',value:k}}));
+function simpleClip(n,o){
+ const a=n.absoluteBoundingBox,m=n.absoluteTransform;
+ if(!a||!m||a.width<=0||a.height<=0)return null;
+ const c={x:a.x-o.x,y:a.y-o.y,w:a.width,h:a.height,radius:typeof n.cornerRadius==='number'?n.cornerRadius:0,ellipse:n.type==='ELLIPSE'};
+ const oval=c.ellipse&&(!n.arcData||(!n.arcData.innerRadius&&Math.abs(n.arcData.endingAngle-n.arcData.startingAngle)>6.28));
+ if(Math.abs(m[0][1])+Math.abs(m[1][0])<.00001 && (oval||(['FRAME','COMPONENT','INSTANCE','RECTANGLE'].includes(n.type)&&typeof n.cornerRadius==='number'&&!n.cornerSmoothing)))return c;
+ const paths=n.fillGeometry;
+ if(!paths||paths.length!==1||!paths[0].data||!/^[-+,.0-9eEMmLlHhVvCcSsQqTtZz\s]+$/.test(paths[0].data))return null;
+ c.path=paths[0].data;c.even=paths[0].windingRule==='EVENODD';
+ c.matrix=[m[0][0],m[0][1],m[0][2]-o.x,m[1][0],m[1][1],m[1][2]-o.y];
+ return c;
+}
+function hardMask(n){
+ if(visible(n.effects).length||n.opacity!==1||n.maskType==='LUMINANCE')return false;
+ if(n.maskType==='VECTOR')return true;
+ const p=visible(n.fills);
+ return !visible(n.strokes).length&&p.length===1&&p[0].type==='SOLID'&&(p[0].opacity==null||p[0].opacity===1);
+}
+function originalAsset(p,ctx){
+ const k=p.imageHash;
+ if(!ctx.pending.has(k)){
+  ctx.pending.set(k,render(async()=>{
+   const im=figma.getImageByHash(k);
+   if(!im)return null;
+   const dim=await im.getSizeAsync(),bytes=await im.getBytesAsync();
+   if(!dim.width||!dim.height||!(bytes[0]===137&&bytes[1]===80||bytes[0]===255&&bytes[1]===216))return null;
+   const index=ctx.assets.length;
+   ctx.assets.push({w:dim.width,h:dim.height,data:b64(bytes)});
+   return {index,w:dim.width,h:dim.height};
+  }).catch(()=>null));
+ }
+ return ctx.pending.get(k);
+}
+async function imageLayer(n,o,d,ctx){
+ const p=visible(n.fills)[0],clip=simpleClip(n,o);
+ if(!clip||!p.imageHash||!['FILL','FIT','CROP'].includes(p.scaleMode)||p.rotation||p.blendMode&&p.blendMode!=='NORMAL')return null;
+ if(p.filters&&Object.keys(p.filters).some(k=>Math.abs(p.filters[k])>1e-6))return null;
+ const m=p.imageTransform;
+ if(p.scaleMode==='CROP'&&(!m||m[0][0]<=0||m[1][1]<=0||Math.abs(m[0][1])+Math.abs(m[1][0])>.00001))return null;
+ const im=await originalAsset(p,ctx);
+ if(!im)return null;
+ const s=(p.scaleMode==='FIT'?Math.min:Math.max)(clip.w/im.w,clip.h/im.h);
+ let w=im.w*s,h=im.h*s,x=clip.x+(clip.w-w)/2,y=clip.y+(clip.h-h)/2;
+ if(p.scaleMode==='CROP'){
+  w=clip.w/m[0][0];h=clip.h/m[1][1];x=clip.x-m[0][2]*w;y=clip.y-m[1][2]*h;
+ }
+ if(Math.max(w,h)>16000||Math.max(Math.abs(x),Math.abs(y))>32000)return null;
+ const img={kind:'bitmap',name:n.name+' · '+im.w+' × '+im.h+' px',imageIndex:im.index,x,y,w,h,alpha:p.opacity==null?1:p.opacity};
+ d.originals++;
+ return Object.assign(base(n,n.absoluteBoundingBox,o),{kind:'group',clip,kids:[img]});
+}
 function base(node,b,o){
  return {name:node.name,x:b.x-o.x,y:b.y-o.y,w:b.width,h:b.height,alpha:node.opacity==null?1:node.opacity};
 }
@@ -25,7 +90,7 @@ function linearFill(p){
  const m=p.gradientTransform[0];
  return {axis:[m[0],m[1],m[2]],stops:p.gradientStops.map(g=>({at:g.position,color:rgb(g.color).concat(g.color.a)}))};
 }
-async function pack(n,o,d){
+async function pack(n,o,d,ctx){
  if(!n.visible || !n.opacity || !n.absoluteBoundingBox)return null;
  const b=n.absoluteBoundingBox, z=base(n,b,o), t=n.type, f=paint(visible(n.fills)), s=paint(visible(n.strokes));
  const tr=n.absoluteTransform;
@@ -40,7 +105,7 @@ async function pack(n,o,d){
   const a=base(n,r,o); a.alpha=1;
   if(svg){
    try{
-    const xml=await n.exportAsync({format:'SVG_STRING',svgOutlineText:false,svgIdAttribute:true,svgSimplifyStroke:false});
+    const xml=await render(()=>n.exportAsync({format:'SVG_STRING',svgOutlineText:false,svgIdAttribute:true,svgSimplifyStroke:false}));
     if(typeof xml==='string'&&!(xml.length>24000&&Math.max(r.width,r.height)<240)&&!/<(?:image|foreignObject|filter)\b/i.test(xml)){
       a.kind='svg';a.xml=xml;
       // Have a local transparent fallback for advanced SVGs without replacing the original vectors.
@@ -60,21 +125,24 @@ async function pack(n,o,d){
  if(n.isMask||(effect&&t!=='TEXT'&&!(group&&countText(n))))return flat('效果、混合模式或蒙版',false);
  if(effect)hard('保留可编辑内容，效果或混合模式需校对');
  if(group){
-  const masked=n.children.some(c=>c.visible&&c.isMask);
-  const clipped=n.clipsContent&&(n.cornerRadius!==0||n.children.some(c=>{
-    if(!c.visible)return false;
-    const r=c.absoluteRenderBounds;
-    return r&&(r.x<b.x-.05||r.y<b.y-.05||r.x+r.width>b.x+b.width+.05||r.y+r.height>b.y+b.height+.05);
-  }));
-  if(masked&&!countText(n))return flat('蒙版图像',false);
+  const masks=n.children.filter(c=>c.visible&&c.isMask);
+  const clipped=n.clipsContent;
+  const complex=masks.some(c=>!hardMask(c)||!simpleClip(c,o));
+  if(complex&&!countText(n)){
+   const rendered=await flat('透明度或复杂蒙版',false);
+   if(!rendered||!ctx.keepOriginal||!masks[0].absoluteBoundingBox)return rendered;
+   const originals=(await Promise.all(n.children.filter(c=>!c.isMask).map(c=>pack(c,o,d,ctx)))).filter(Boolean);
+   if(!originals.length)return rendered;
+   const edit=Object.assign(base(n,b,o),{kind:'group',name:'原始素材 · 隐藏以保留蒙版效果',clip:simpleClip(masks[0],o)||undefined,kids:originals,hiddenSource:true});
+   hard('已额外保留隐藏的原始素材，显示前请隐藏效果图');
+   return Object.assign(z,{kind:'group',alpha:1,kids:[edit,rendered]});
+  }
   if(clipped&&turned)return flat('旋转裁切框',false);
-  if(masked)hard('文字蒙版按边界裁切，请核对透明度');
+  if(complex)hard('文字蒙版按边界裁切，请核对透明度');
   const kids=[];
-  if(clipped||masked){
-   const mask=masked?n.children.find(c=>c.visible&&c.isMask):n;
-   const mb=mask.absoluteBoundingBox||b;
-   z.clip={x:mb.x-o.x,y:mb.y-o.y,w:mb.width,h:mb.height,radius:typeof mask.cornerRadius==='number'?mask.cornerRadius:0,ellipse:mask.type==='ELLIPSE'};
-   if(typeof mask.cornerRadius==='symbol'||mask.cornerSmoothing)hard('异形圆角需校对');
+  if(clipped){
+   z.clip=simpleClip(n,o)||{x:z.x,y:z.y,w:z.w,h:z.h,radius:0};
+   if(!z.clip.path&&(typeof n.cornerRadius==='symbol'||n.cornerSmoothing))hard('异形圆角需校对');
   }
   if(f!==null||s!==null){
    if(turned||f===false||s===false||typeof n.cornerRadius==='symbol'){
@@ -92,7 +160,19 @@ async function pack(n,o,d){
     }finally{box.remove()}
    }else kids.push(Object.assign(base(n,b,o),{kind:'rect',name:n.name+' · 背景',alpha:1,fill:f,stroke:s,weight:line,align:n.strokeAlign,radius:n.cornerRadius||0}));
   }
-  for(const c of n.children){if(c.isMask)continue;const k=await pack(c,o,d);if(k)kids.push(k)}
+  // Each Figma mask covers subsequent siblings up to the next mask.
+  const children=Array.from(n.children);
+  const pieces=await Promise.all(children.map(c=>c.isMask?null:pack(c,o,d,ctx)));
+  let dest=kids;
+  for(let i=0;i<children.length;i++){
+   const c=children[i];
+   if(c.visible&&c.isMask){
+    const mb=c.absoluteBoundingBox||b;
+    const clip=simpleClip(c,o)||{x:mb.x-o.x,y:mb.y-o.y,w:mb.width,h:mb.height,radius:0};
+    dest=[];kids.push(Object.assign(base(c,mb,o),{kind:'group',alpha:1,clip,kids:dest}));
+   }else if(pieces[i])dest.push(pieces[i]);
+  }
+  for(let i=kids.length-1;i>=0;i--)if(kids[i].kids&&!kids[i].kids.length)kids.splice(i,1);
   if(!kids.length)return null;
   return Object.assign(z,{kind:'group',kids:kids});
  }
@@ -122,7 +202,7 @@ async function pack(n,o,d){
   if(s===false)hard('复杂文字描边需校对');
   // SVG text rows preserve baselines for both single-style and mixed-style lines.
   try{
-   const xml=await n.exportAsync({format:'SVG_STRING',svgOutlineText:false,useAbsoluteBounds:true});
+   const xml=await render(()=>n.exportAsync({format:'SVG_STRING',svgOutlineText:false,useAbsoluteBounds:true}));
    const rows=readRows(xml,n.characters);
    if(rows.length){
     z.rows=rows;
@@ -132,6 +212,12 @@ async function pack(n,o,d){
   if(!z.rows)hard('段落重排需校对');
   if(n.characters.trim())d.liveText++;
   return z;
+ }
+ const fills=visible(n.fills);
+ if(ctx.keepOriginal&&!turned&&!s&&fills.length===1&&fills[0].type==='IMAGE'){
+  const original=await imageLayer(n,o,d,ctx);
+  if(original)return original;
+  hard('此图片需要渲染外观，无法直接嵌入原图');
  }
  if(t==='RECTANGLE'&&f===false)return flat('图片或渐变背景',false);
  if(!turned&&f!==false&&s!==false&&(!s||line>0)&&!(n.dashPattern||[]).length&&!n.cornerSmoothing&&
@@ -188,21 +274,36 @@ function nearby(){
  if(!options.length)throw Error('请先选一个画框或组，再点导出。');
  figma.ui.postMessage({options:options.slice(0,30)});
 }
-async function encode(id){
- const sel=id?[await figma.getNodeByIdAsync(id)]:figma.currentPage.selection;
+async function encode(m){
+ const started=Date.now();
+ const sel=m.id?[await figma.getNodeByIdAsync(m.id)]:m.ids?await Promise.all(m.ids.map(id=>figma.getNodeByIdAsync(id))):Array.from(figma.currentPage.selection);
  if(!sel.length)return nearby();
- if(sel.length!==1)throw Error('请只选一个画框或组，多项可先编组。');
- const n=sel[0];if(!n)throw Error('画框已变化，请重新选择。');
- const b=n.absoluteBoundingBox;
- if(!b||b.width<=0||b.height<=0||Math.max(b.width,b.height)>16000)throw Error('请使用宽高在 0 到 16000 px 之间的画框。');
- const d={version:1,generator:'LayerPort 0.6',source:'figma',name:n.name,w:b.width,h:b.height,notes:[],kids:[],sourceText:countText(n),liveText:0,flatText:0};
- info('正在读取图层与字体…');
- const root=await pack(n,b,d);if(!root)throw Error('所选内容为空。');
- d.kids=[root];
- d.notes.unshift('原生文字 '+d.liveText+' / '+d.sourceText+' 层'+(d.sourceText>d.liveText?'，请检查未保留的文字':''));
- info('正在生成原稿校样…');
- d.ref=b64(await png(n,Math.min(1,4096/Math.max(d.w,d.h)),true));
- figma.ui.postMessage({doc:d});
+ if(!m.multi&&sel.length>1)throw Error('选中了多个图层。勾选「多画板」或只选一个画框。');
+ if(sel.length>30)throw Error('每次最多 30 个画板，请分批导出。');
+ for(const n of sel){
+  if(!n)throw Error('画框已变化，请重新选择。');
+  const b=n.absoluteBoundingBox;
+  if(!b||b.width<=0||b.height<=0||Math.max(b.width,b.height)>16000)throw Error('请使用宽高在 0 到 16000 px 之间的画框。');
+ }
+ if(!m.ids&&sel.length>1)sel.sort((x,y)=>x.absoluteBoundingBox.y-y.absoluteBoundingBox.y||x.absoluteBoundingBox.x-y.absoluteBoundingBox.x);
+ const ctx={pending:new Map(),assets:[],keepOriginal:m.original!==false};
+ const boards=[];
+ for(let i=0;i<sel.length;i++){
+  const n=sel[i],b=n.absoluteBoundingBox;
+  const d={version:1,generator:'LayerPort 0.7',source:'figma',name:n.name,w:b.width,h:b.height,notes:[],kids:[],sourceText:countText(n),liveText:0,flatText:0,originals:0};
+  info('读取图层、字体与原图   '+(i+1)+' / '+sel.length+'   '+n.name);
+  const parts=await Promise.all([pack(n,b,d,ctx),png(n,Math.min(1,4096/Math.max(d.w,d.h)),true)]);
+  if(!parts[0])throw Error(n.name+' 的内容为空。');
+  d.kids=[parts[0]];d.ref=b64(parts[1]);
+  d.notes.unshift('原生文字 '+d.liveText+' / '+d.sourceText+' 层 · 原图 '+d.originals+' 处'+(d.sourceText>d.liveText?'，请检查未保留的文字':''));
+  boards.push(d);
+ }
+ const sum=k=>boards.reduce((a,v)=>a+v[k],0);
+ const out=boards.length===1?boards[0]:{generator:'LayerPort 0.7',source:'figma',name:boards[0].name+' 等 '+boards.length+' 个画板',w:boards[0].w,h:boards[0].h,boards,notes:boards.map(p=>p.name+' · '+p.notes[0]),liveText:sum('liveText'),sourceText:sum('sourceText'),originals:sum('originals')};
+ if(ctx.assets.length)out.assets=ctx.assets;
+ if(ctx.assets.length||boards.length>1)out.version=2;
+ out.exportMs=Date.now()-started;
+ figma.ui.postMessage({doc:out});
 }
 const color=c=>({type:'SOLID',color:{r:c[0]/255,g:c[1]/255,b:c[2]/255},opacity:c.length>3?c[3]:1});
 function size(n,w,h){ n.resize(Math.max(.01,w),Math.max(.01,h)) }
@@ -226,7 +327,14 @@ async function decode(d){
    const kids=[];
    for(const c of a.kids){const child=await make(c,parent);if(child)kids.push(child)}
    if(!kids.length)return null;
-   if(a.clip){
+   if(a.clip&&a.clip.path){
+    const c=a.clip,mask=figma.createVector();
+    parent.insertChild(parent.children.indexOf(kids[0]),mask);
+    mask.vectorPaths=[{windingRule:c.even?'EVENODD':'NONZERO',data:c.path}];
+    mask.x=c.x;mask.y=c.y;mask.fills=[color([0,0,0])];mask.strokes=[];
+    mask.name='剪贴蒙版';n=figma.group([mask].concat(kids),parent);
+    mask.isMask=true;mask.maskType='VECTOR';
+   }else if(a.clip){
     const c=a.clip;
     n=figma.createFrame();parent.appendChild(n);n.fills=[];size(n,c.w,c.h);
     n.x=c.x;n.y=c.y;n.clipsContent=true;
@@ -276,5 +384,7 @@ async function decode(d){
   figma.ui.postMessage({preview:preview,ref:d.ref,notes:notes,status:'已导入 '+d.name});
  }catch(e){page.remove();throw e}
 }
-figma.showUI(__html__,{width:362,height:464,themeColors:true});
-figma.ui.onmessage=async m=>{try{if(m.action==='save')await encode(m.id);else if(m.action==='nearby')nearby();else if(m.action==='load')await decode(m.doc)}catch(e){figma.ui.postMessage({error:String(e)})}};
+figma.showUI(__html__,{width:390,height:576,themeColors:true});
+figma.ui.onmessage=async m=>{try{if(m.action==='save')await encode(m);else if(m.action==='wake'&&/^lp7-[a-f0-9]{32}$/.test(m.token)){
+  try{figma.openExternal('layerport://receive/'+m.token)}catch(_){info('请保持 Mac 版 LayerPort 运行，保存到桌面或下载后自动接收。')}
+ }else if(m.action==='nearby')nearby();else if(m.action==='load')await decode(m.doc)}catch(e){figma.ui.postMessage({error:String(e)})}};
