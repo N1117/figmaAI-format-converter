@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// Figma chooses the save path. Accept only new, complete files with a 0.7
+// Figma chooses the save path. Accept only new, complete files with a 0.7/0.8
 // delivery ticket. Deep links can never specify a path, command or destination.
 final class Handoff {
  private let started=Date()
@@ -62,7 +62,7 @@ final class Handoff {
    }
    let modified=(try? u.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince(started) ?? -10
    guard d["handoff"] as? String==token,d["source"] as? String=="figma",
-         d["generator"] as? String=="LayerPort 0.7",let ms=d["created"] as? Double,
+         let generator=d["generator"] as? String,["LayerPort 0.7","LayerPort 0.8"].contains(generator),let ms=d["created"] as? Double,
          abs(ms/1000-now.timeIntervalSince1970)<7200,
          token==expected || modified >= -1 else{continue}
    mark(d);return (u,d)

@@ -8,12 +8,11 @@ body{margin:16px 20px} h1{display:flex;align-items:center;gap:6px}small{font-siz
 section{background:var(--figma-color-bg-secondary,#f4f3fa);padding:10px 12px;border-radius:10px;margin-bottom:14px}label{display:flex;align-items:center;gap:7px;padding:3px 0;cursor:pointer;font-weight:550}
 input{accent-color:#6948e9;margin:0} .caption{font-size:11px;opacity:.72;padding-left:20px;margin:0 0 3px}#status{margin-top:6px}#notes{max-height:76px}#choices{max-height:107px}#choices label{overflow-wrap:anywhere}
 </style>
-<h1><i>◩</i> LayerPort <small>0.7</small></h1>
-<p>每个文字图层保留一个文本框，印刷出血在 Mac 端确认。</p>
+<h1><i>◩</i> LayerPort <small>0.8</small></h1>
+<p>自动保留原图像素和剪贴蒙版。画板尺寸与出血在 Mac 端设置。</p>
 <section>
 <label><input type="checkbox" id="multi">多画板合并为一份 AI</label>
 <div class="caption">多选画框，或在下方从当前视野勾选。</div>
-<label><input type="checkbox" checked id="original">保留原图像素和剪贴蒙版</label>
 <label><input type="checkbox" checked id="auto">保存后切换到 LayerPort</label>
 <div class="caption">请先打开一次 Mac 版。保存到桌面或下载文件夹。</div>
 </section>
@@ -24,11 +23,11 @@ input{accent-color:#6948e9;margin:0} .caption{font-size:11px;opacity:.72;padding
 <script>
 const el=id=>document.getElementById(id),send=m=>parent.postMessage({pluginMessage:m},'*');
 function busy(b){el('save').disabled=el('load').disabled=el('near').disabled=b;if(b){el('choices').replaceChildren();el('link').hidden=true;el('view').replaceChildren();el('notes').innerText='';el('status').textContent='处理中…'}}
-const multi=el('multi'),original=el('original'),auto=el('auto');
+const multi=el('multi'),auto=el('auto');
 function start(id){
  const ids=Array.from(el('choices').querySelectorAll('input:checked')).map(k=>k.value);
  if(!id&&el('choices').querySelector('input')&&!ids.length){el('status').textContent='请先勾选画框。';return}
- busy(true);send({action:'save',multi:multi.checked,original:original.checked,id,ids:ids.length?ids:undefined});
+ busy(true);send({action:'save',multi:multi.checked,id,ids:ids.length?ids:undefined});
 }
 function refresh(){el('choices').replaceChildren();el('save').textContent=multi.checked?'导出多个画板 → Mac':'导出选区 → Mac'}
 multi.onchange=refresh;
@@ -51,7 +50,7 @@ function buildFile(){
  }
  pieces.push('}');
  const blob=new Blob(pieces,{type:'application/octet-stream'});
- if(blob.size>=600000000){a.hidden=true;el('status').textContent='超过 600 MB，请减少画板数或关闭原图选项。';return}
+ if(blob.size>=600000000){a.hidden=true;el('status').textContent='超过 600 MB，请减少画板数量或拆分大图后重试。';return}
  a.href=URL.createObjectURL(blob);
  a.download=(last.name.replace(/[\\/:*?"<>|]/g,'-').slice(0,75)||'Figma')+'.layerport';a.hidden=false;
  a.textContent=auto.checked?'保存文件并打开 LayerPort':'保存 .layerport';

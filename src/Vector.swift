@@ -133,3 +133,24 @@ func clipGeometry(_ clip:Obj)throws ->Obj {
  }
  return c
 }
+
+// Illustrator's path stroke is centered. Compute that centerline here, in
+// source units, independently of any clip path, fill geometry or page scale.
+func strokeGeometry(_ z:Obj)throws->Obj?{
+ guard let kind=z["kind"] as? String,["rect","ellipse"].contains(kind),z["stroke"] is [Any] else{return nil}
+ guard let weight=z["weight"] as? Double,weight>0,weight.isFinite,weight<1e6,
+       let x=z["x"] as? Double,let y=z["y"] as? Double,
+       let w=z["w"] as? Double,let h=z["h"] as? Double,min(w,h)>0 else{throw Issue("描边缺少有效的宽度或路径。")}
+ let inset:Double
+ switch z["align"] as? String {
+ case "INSIDE":inset=weight/2
+ case "OUTSIDE":inset = -weight/2
+ default:inset=0
+ }
+ let r=max(0,min(z["radius"] as? Double ?? 0,min(w,h)/2))
+ if inset>0 && weight*2>=min(w,h) && (z["dash"] as? [Double] ?? []).isEmpty{
+  return ["x":x,"y":y,"w":w,"h":h,"radius":r,"solid":true]
+ }
+ return ["x":x+inset,"y":y+inset,"w":max(0.001,w-2*inset),"h":max(0.001,h-2*inset),
+         "radius":r>0 ? max(0,r-inset):0]
+}

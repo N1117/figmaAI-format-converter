@@ -183,3 +183,66 @@ func composeStory(_ a:inout Obj) throws {
  a["value"]=text;a["runs"]=spans;a["joined"]=true
  if samples != nil{a["samples"]=newSamples}
 }
+
+// Illustrator applies opacity to a point-text frame. Preserve the brightest
+// run's opacity and compensate the other character colors against the local
+// backdrop. For a flat backdrop B, A*(q*C+(1-q)*B)+(1-A)*B is the source
+// composition when q=runAlpha/A. This keeps one editable story and its styles.
+extension ProofLayout{
+ func backdrop(_ a:Obj)->(rgb:[Double],stable:Bool)?{
+  guard let x=a["x"] as? Double,let y=a["y"] as? Double,let w=a["w"] as? Double,let h=a["h"] as? Double else{return nil}
+  let l=max(0,Int(ceil(x*scale))),r=min(width,Int(floor((x+w)*scale)))
+  let t=max(0,Int(ceil(y*scale))),b=min(height,Int(floor((y+h)*scale)))
+  guard l<r,t<b else{return nil}
+  var bins=[Int:(count:Int,red:Int,green:Int,blue:Int)](),count=0
+  let dx=max(1,(r-l)/160),dy=max(1,(b-t)/80)
+  for v in stride(from:t,to:b,by:dy){
+   for u in stride(from:l,to:r,by:dx){
+    let i=4*(v*width+u)
+    count+=1
+    guard data[i+3]>=250 else{continue}
+    let red=Int(data[i]),green=Int(data[i+1]),blue=Int(data[i+2])
+    let key=((red>>3)<<10)|((green>>3)<<5)|(blue>>3)
+    let prev=bins[key] ?? (0,0,0,0)
+    bins[key]=(prev.0+1,prev.1+red,prev.2+green,prev.3+blue)
+   }
+  }
+  guard let best=bins.max(by:{$0.value.count==$1.value.count ? $0.key>$1.key:$0.value.count<$1.value.count})?.value,
+        bins.values.reduce(0,{$0+$1.count})>count/2 else{return nil}
+  return ([best.red,best.green,best.blue].map{Double($0)/Double(best.count)},best.count*3>=count)
+ }
+}
+private func paintOpacity(_ fill:[Double])->Double{
+ fill.count>=4 ? max(0,min(1,fill[3])):1
+}
+func hasMixedAlpha(_ node:Obj)->Bool{
+ guard let runs=node["runs"] as? [Obj],let first=runs.first?["fill"] as? [Double] else{return false}
+ let a=paintOpacity(first)
+ if let s=node["stroke"] as? [Double],abs(paintOpacity(s)-a)>0.00001{return true}
+ return runs.contains{abs(paintOpacity($0["fill"] as? [Double] ?? [])-a)>0.00001}
+}
+func matchTextOpacity(_ node:inout Obj,backdrop:[Double])throws{
+ guard var runs=node["runs"] as? [Obj],backdrop.count==3,let value=node["value"] as? String else{throw Issue("文字分段缺少颜色。")}
+ let ink=node["stroke"] as? [Double]
+ let maxAlpha=max(ink.map(paintOpacity) ?? 0,runs.map{paintOpacity($0["fill"] as? [Double] ?? [])}.max() ?? 0)
+ guard maxAlpha>0 else{return}
+ var samples=node["samples"] as? Obj
+ func match(_ rgb:[Double],_ opacity:Double)->[Double]{
+  let ratio=opacity/maxAlpha
+  return (0..<3).map{max(0,min(255,backdrop[$0]+(rgb[$0]-backdrop[$0])*ratio))}
+ }
+ let length=value.utf16.count
+ for i in runs.indices{
+  guard let c=runs[i]["fill"] as? [Double],c.count>=3 else{throw Issue("无法读取高亮文字的颜色。")}
+  let alpha=paintOpacity(c)
+  runs[i]["fill"]=match(c,alpha)+[maxAlpha]
+  if samples != nil,let lo=runs[i]["start"] as? Int,let hi=runs[i]["end"] as? Int,lo>=0,hi>lo,hi<=length{
+   for j in lo..<hi{
+    if let sample=samples?[String(j)] as? [Int],sample.count>=3{samples?[String(j)]=match(sample.map(Double.init),alpha)}
+   }
+  }
+ }
+ if let s=ink,s.count>=3{node["stroke"]=match(s,paintOpacity(s))+[maxAlpha]}
+ node["runs"]=runs
+ if let samples=samples{node["samples"]=samples}
+}

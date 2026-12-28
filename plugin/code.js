@@ -97,6 +97,26 @@ async function pack(n,o,d,ctx){
  const turned=Math.abs(tr[0][1])>0.00001||Math.abs(tr[1][0])>0.00001||tr[0][0]<0||tr[1][1]<0;
  const effect=visible(n.effects).length>0||!['NORMAL','PASS_THROUGH'].includes(n.blendMode);
  const line=typeof n.strokeWeight==='number'?n.strokeWeight:0;
+ const oval=t==='ELLIPSE'&&(!n.arcData||(!n.arcData.innerRadius&&Math.abs(n.arcData.endingAngle-n.arcData.startingAngle)>6.28));
+ const boxShape=['RECTANGLE','FRAME','COMPONENT','INSTANCE','COMPONENT_SET'].includes(t)&&typeof n.cornerRadius==='number';
+ const nativePen=!!s&&line>0&&!n.cornerSmoothing&&!turned&&(oval||boxShape);
+ const fills=visible(n.fills);
+ const canEmbed=!turned&&(s===null||nativePen)&&fills.length===1&&fills[0].type==='IMAGE';
+ function strokeInfo(){
+  return {stroke:s,weight:line,align:n.strokeAlign,cap:typeof n.strokeCap==='string'?n.strokeCap:undefined,
+   join:typeof n.strokeJoin==='string'?n.strokeJoin:undefined,dash:Array.from(n.dashPattern||[])};
+ }
+ function strokeLayer(){
+  return Object.assign(base(n,b,o),{kind:t==='ELLIPSE'?'ellipse':'rect',alpha:1,name:n.name+' · 描边',radius:n.cornerRadius||0},strokeInfo());
+ }
+ // Clip the content, then paint the frame's own stroke above it. The
+ // original image and mask stay editable even when the image has a border.
+ function withBorder(content){
+  if(!nativePen)return content;
+  if(!content)return Object.assign(strokeLayer(),{alpha:z.alpha});
+  const outer=Object.assign({},z,{kind:'group',kids:[Object.assign({},content,{alpha:1}),strokeLayer()]});
+  delete outer.clip;return outer;
+ }
  const hard=edge=>{d.notes.push(n.name.slice(0,45)+' · '+edge)};
  async function flat(why,svg){
   const whole=t==='RECTANGLE'&&!effect&&!turned&&!s;
@@ -130,7 +150,7 @@ async function pack(n,o,d,ctx){
   const complex=masks.some(c=>!hardMask(c)||!simpleClip(c,o));
   if(complex&&!countText(n)){
    const rendered=await flat('透明度或复杂蒙版',false);
-   if(!rendered||!ctx.keepOriginal||!masks[0].absoluteBoundingBox)return rendered;
+   if(!rendered||!masks[0].absoluteBoundingBox)return rendered;
    const originals=(await Promise.all(n.children.filter(c=>!c.isMask).map(c=>pack(c,o,d,ctx)))).filter(Boolean);
    if(!originals.length)return rendered;
    const edit=Object.assign(base(n,b,o),{kind:'group',name:'原始素材 · 隐藏以保留蒙版效果',clip:simpleClip(masks[0],o)||undefined,kids:originals,hiddenSource:true});
@@ -144,13 +164,21 @@ async function pack(n,o,d,ctx){
    z.clip=simpleClip(n,o)||{x:z.x,y:z.y,w:z.w,h:z.h,radius:0};
    if(!z.clip.path&&(typeof n.cornerRadius==='symbol'||n.cornerSmoothing))hard('异形圆角需校对');
   }
-  if(f!==null||s!==null){
-   if(turned||f===false||s===false||typeof n.cornerRadius==='symbol'){
+  const background=canEmbed&&!effect?await imageLayer(n,o,d,ctx):null;
+  if(background){
+   background.alpha=1;background.name=n.name+' · 原图背景';kids.push(background);
+  }else if(f!==null||(s!==null&&!nativePen)){
+   if(turned||f===false||s===false||typeof n.cornerRadius==='symbol'||(s&&!nativePen)){
     if(!countText(n))return flat('复杂容器背景',false);
     // Render just the background. Do not hide, detach or edit the source's children.
     const box=figma.createRectangle();
     try{
-     box.resize(n.width,n.height);box.fills=n.fills;box.strokes=n.strokes||[];
+     box.resize(n.width,n.height);box.fills=n.fills;box.strokes=nativePen?[]:(n.strokes||[]);
+     if(!nativePen){
+      for(const edge of ['strokeTopWeight','strokeRightWeight','strokeBottomWeight','strokeLeftWeight'])
+       if(typeof n[edge]==='number')box[edge]=n[edge];
+      if(n.dashPattern)box.dashPattern=n.dashPattern;
+     }
      if(line)box.strokeWeight=line;
      if(n.strokeAlign)box.strokeAlign=n.strokeAlign;
      for(const key of ['topLeftRadius','topRightRadius','bottomLeftRadius','bottomRightRadius'])if(typeof n[key]==='number')box[key]=n[key];
@@ -158,7 +186,7 @@ async function pack(n,o,d,ctx){
      const bg=base(n,box.absoluteRenderBounds||b,o);
      bg.kind='bitmap';bg.alpha=1;bg.name=n.name+' · 背景';bg.data=b64(await png(box,Math.min(2,7200/Math.max(b.width,b.height)),false));kids.push(bg);
     }finally{box.remove()}
-   }else kids.push(Object.assign(base(n,b,o),{kind:'rect',name:n.name+' · 背景',alpha:1,fill:f,stroke:s,weight:line,align:n.strokeAlign,radius:n.cornerRadius||0}));
+   }else kids.push(Object.assign(base(n,b,o),{kind:'rect',name:n.name+' · 背景',alpha:1,fill:f,stroke:null,radius:n.cornerRadius||0}));
   }
   // Each Figma mask covers subsequent siblings up to the next mask.
   const children=Array.from(n.children);
@@ -173,8 +201,7 @@ async function pack(n,o,d,ctx){
    }else if(pieces[i])dest.push(pieces[i]);
   }
   for(let i=kids.length-1;i>=0;i--)if(kids[i].kids&&!kids[i].kids.length)kids.splice(i,1);
-  if(!kids.length)return null;
-  return Object.assign(z,{kind:'group',kids:kids});
+  return withBorder(kids.length?Object.assign(z,{kind:'group',kids:kids}):null);
  }
  if(t==='TEXT'&&!turned&&n.characters){
   const spans=n.getStyledTextSegments(['fontName','fontSize','fills','lineHeight','letterSpacing','textCase','textDecoration']);
@@ -213,17 +240,16 @@ async function pack(n,o,d,ctx){
   if(n.characters.trim())d.liveText++;
   return z;
  }
- const fills=visible(n.fills);
- if(ctx.keepOriginal&&!turned&&!s&&fills.length===1&&fills[0].type==='IMAGE'){
+ if(canEmbed){
   const original=await imageLayer(n,o,d,ctx);
-  if(original)return original;
+  if(original)return withBorder(original);
   hard('此图片需要渲染外观，无法直接嵌入原图');
  }
  if(t==='RECTANGLE'&&f===false)return flat('图片或渐变背景',false);
- if(!turned&&f!==false&&s!==false&&(!s||line>0)&&!(n.dashPattern||[]).length&&!n.cornerSmoothing&&
-   ((t==='RECTANGLE'&&typeof n.cornerRadius==='number')||(t==='ELLIPSE'&&(!n.arcData||(!n.arcData.innerRadius&&Math.abs(n.arcData.endingAngle-n.arcData.startingAngle)>6.28))))){
+ if(!turned&&f!==false&&s!==false&&(!s||nativePen)&&!n.cornerSmoothing&&
+   ((t==='RECTANGLE'&&boxShape)||oval)){
    if(!s&&!f)return null;
-   return Object.assign(z,{kind:t==='ELLIPSE'?'ellipse':'rect',fill:f,stroke:s,align:n.strokeAlign,weight:line,radius:n.cornerRadius||0});
+   return Object.assign(z,{kind:t==='ELLIPSE'?'ellipse':'rect',fill:f,radius:n.cornerRadius||0},strokeInfo());
  }
  return flat('图片、旋转文字或复杂外观',t!=='TEXT'&&!visible(n.fills).some(v=>v.type==='IMAGE'));
 }
@@ -286,11 +312,11 @@ async function encode(m){
   if(!b||b.width<=0||b.height<=0||Math.max(b.width,b.height)>16000)throw Error('请使用宽高在 0 到 16000 px 之间的画框。');
  }
  if(!m.ids&&sel.length>1)sel.sort((x,y)=>x.absoluteBoundingBox.y-y.absoluteBoundingBox.y||x.absoluteBoundingBox.x-y.absoluteBoundingBox.x);
- const ctx={pending:new Map(),assets:[],keepOriginal:m.original!==false};
+ const ctx={pending:new Map(),assets:[]};
  const boards=[];
  for(let i=0;i<sel.length;i++){
   const n=sel[i],b=n.absoluteBoundingBox;
-  const d={version:1,generator:'LayerPort 0.7',source:'figma',name:n.name,w:b.width,h:b.height,notes:[],kids:[],sourceText:countText(n),liveText:0,flatText:0,originals:0};
+  const d={version:1,generator:'LayerPort 0.8',source:'figma',name:n.name,w:b.width,h:b.height,notes:[],kids:[],sourceText:countText(n),liveText:0,flatText:0,originals:0};
   info('读取图层、字体与原图   '+(i+1)+' / '+sel.length+'   '+n.name);
   const parts=await Promise.all([pack(n,b,d,ctx),png(n,Math.min(1,4096/Math.max(d.w,d.h)),true)]);
   if(!parts[0])throw Error(n.name+' 的内容为空。');
@@ -299,7 +325,7 @@ async function encode(m){
   boards.push(d);
  }
  const sum=k=>boards.reduce((a,v)=>a+v[k],0);
- const out=boards.length===1?boards[0]:{generator:'LayerPort 0.7',source:'figma',name:boards[0].name+' 等 '+boards.length+' 个画板',w:boards[0].w,h:boards[0].h,boards,notes:boards.map(p=>p.name+' · '+p.notes[0]),liveText:sum('liveText'),sourceText:sum('sourceText'),originals:sum('originals')};
+ const out=boards.length===1?boards[0]:{generator:'LayerPort 0.8',source:'figma',name:boards[0].name+' 等 '+boards.length+' 个画板',w:boards[0].w,h:boards[0].h,boards,notes:boards.map(p=>p.name+' · '+p.notes[0]),liveText:sum('liveText'),sourceText:sum('sourceText'),originals:sum('originals')};
  if(ctx.assets.length)out.assets=ctx.assets;
  if(ctx.assets.length||boards.length>1)out.version=2;
  out.exportMs=Date.now()-started;

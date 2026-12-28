@@ -28,7 +28,7 @@ final class StateModel:ObservableObject{
  var boards:[Obj]{input.map{pages($0)} ?? []}
  var selectedBoard:Obj?{boards.indices.contains(boardNumber) ? boards[boardNumber]:nil}
  var printEligible:Bool{!boards.isEmpty && boards.allSatisfy{PrintPlan($0) != nil}}
- private var canReceive:Bool{autoReceive && !busy && !waiting && !editingBrief && !showReport && NSApp.modalWindow==nil}
+ private var canReceive:Bool{autoReceive && !busy && !waiting && !editingBrief && !editingCanvas && !showReport && NSApp.modalWindow==nil}
  func checkHandoff(){
   guard canReceive,!scanning else{return}
   if let item=queued{
@@ -72,7 +72,10 @@ final class StateModel:ObservableObject{
  @Published var report=""
  @Published var score=""
  @Published var manual=false
- @Published var printMode=false
+ @Published var canvas=CanvasOptions()
+ @Published var editingCanvas=false
+ var printMode:Bool{canvas.bleed}
+ var outputPage:CanvasPage?{selectedBoard.flatMap{try? canvas.page($0,at:boardNumber)}}
  @Published var outline=false
  @Published var includeFonts=false
  @Published var includeBrief=false
@@ -81,18 +84,7 @@ final class StateModel:ObservableObject{
  @Published var copied=false
  @Published var exported:URL?
  var spec:String{
-  let size:String
-  if printMode,let plan=plan{
-   size="成品尺寸        "+plan.description+"\n印刷出血        上下左右各 3 mm，已含出血"
-  }else if let d=input,let w=d["w"] as? Double,let h=d["h"] as? Double{
-   size=String(format:"画板尺寸        %.2f × %.2f pt，未设置印刷出血",w,h)
-  }else{size="成品尺寸        待载入设计稿"}
-  let lines=boards.enumerated().map{(i,b)->String in
-   let label=b["name"] as? String ?? "画板"
-   let dimensions=printMode ? PrintPlan(b)?.description ?? "待确认":String(format:"%.2f × %.2f pt",b["w"] as? Double ?? 0,b["h"] as? Double ?? 0)
-   return "\(i+1). \(label)   \(dimensions)"
-  }
-  let layout=boards.count>1 ? "画板数量        \(boards.count) 个\n"+lines.joined(separator:"\n")+(printMode ? "\n印刷出血        各页上下左右各 3 mm，已含出血":"\n印刷出血        未设置"):size
+  let layout=canvas.summary(boards)
   return briefs.last.render(name:input == nil ? "印刷品":name,size:layout,outline:outline)
  }
  var packing:Bool{includeBrief || includeFonts}
@@ -106,8 +98,9 @@ final class StateModel:ObservableObject{
  }
  var plan:PrintPlan?{PrintPlan(selectedBoard)}
  var printSummary:String{
-  if printMode,let p=plan{return "成品 "+p.description+"  ·  四边出血 3 mm  ·  RGB"}
-  return "本机处理   ·   1 px = 1 pt   ·   RGB"
+  guard incoming else{return "本机处理   ·   Illustrator → Figma"}
+  if let p=outputPage{return (printMode ? "成品 ":"输出 ")+p.caption+(printMode ? "  ·  四边出血 3 mm":"  ·  无出血")+"  ·  RGB"}
+  return "本机处理   ·   默认 1 px = 1 pt   ·   RGB"
  }
  @Published var pluginHelp=false
  @Published var showReport=false
@@ -118,18 +111,18 @@ final class StateModel:ObservableObject{
   return incoming ? "用插件导出一个画框":"请先在 AI 中选中目标画板"
  }
  func reset(){
-  reusable=nil;copying=false;sourceURL=nil;boardNumber=0;job=nil;report="";score="";images=[nil,nil,nil];index=0;warning="";input=nil;waiting=false;printMode=false;exported=nil
+  reusable=nil;copying=false;sourceURL=nil;boardNumber=0;job=nil;report="";score="";images=[nil,nil,nil];index=0;warning="";input=nil;waiting=false;canvas=CanvasOptions();exported=nil
  }
  func receive(_ url:URL,parsed:Obj?=nil){
   if !url.isFileURL{if autoReceive{receiver.async{[handoff] in handoff.wake(url)}};return}
-  guard !busy else{return}
+  guard !busy,!editingCanvas else{return}
   do{
    let d=try parsed ?? loadDoc(url)
    lastTicket=d["handoff"] as? String
    if let ticket=lastTicket{receiver.async{[handoff] in handoff.mark(["handoff":ticket])}}
    reset();showProof=false;incoming=d["source"] as? String=="figma";input=d
    if incoming && !url.path.hasPrefix(assets.path+"/"){sourceURL=url}
-   printMode=printEligible && boards.allSatisfy{PrintPlan($0)?.standard != nil}
+   canvas.bleed=printEligible && boards.allSatisfy{PrintPlan($0)?.standard != nil}
    refreshBoard()
    report=(d["notes"] as? [String] ?? []).joined(separator:"\n")
    if incoming,d["sourceText"]==nil,(report.contains("裁切或蒙版组") || report.contains("文字填充")){
@@ -143,7 +136,7 @@ final class StateModel:ObservableObject{
    let fm=FileManager.default
    let root=try fm.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).child("LayerPort")
    try fm.createDirectory(at:root,withIntermediateDirectories:true)
-   let folder=root.child("Figma-0.7.0")
+   let folder=root.child("Figma-0.8.0")
    if !fm.fileExists(atPath:folder.path){try fm.copyItem(at:assets.child("plugin"),to:folder)}
    NSWorkspace.shared.activateFileViewerSelecting([folder.child("manifest.json")])
    pluginHelp=true
@@ -159,20 +152,21 @@ final class StateModel:ObservableObject{
   exported=nil
   warning="";busy=true;waiting=false;score="";index=0;images[1]=nil;images[2]=nil;job=nil
   let d=incoming ? input:nil
-  let useBleed=incoming && printMode
+  let sizing=incoming ? canvas:CanvasOptions()
+  let automated = !manual
   let cached = (incoming && !manual && allowReuse) ? reusable:nil
   copying=false
   if !incoming{images[0]=nil;input=nil;report=""}
   DispatchQueue.global(qos:.userInitiated).async{
    do{
-    if let cached=cached,let duplicate=try cached.duplicate(into:finalURL,folder:Delivery.workingDirectory(),bleed:useBleed,outline:curves){
+    if let cached=cached,let duplicate=try cached.duplicate(into:finalURL,folder:Delivery.workingDirectory(),canvas:sizing,outline:curves){
      DispatchQueue.main.async{
       self.job=duplicate;self.busy=false;self.copying=true;self.check()
       if !self.packing{NSWorkspace.shared.open(duplicate.result)}
      }
      return
     }
-    let j=try prepare(d,dir:Delivery.workingDirectory(),template:assets.child("bridge.jsx"),printMode:useBleed,outline:curves,destination:finalURL)
+    let j=try prepare(d,dir:Delivery.workingDirectory(),template:assets.child("bridge.jsx"),outline:curves,destination:finalURL,canvas:sizing,automated:automated)
     DispatchQueue.main.async{
      self.job=j;self.busy=false
      if self.manual{self.fallback("")}else{self.automate(j)}
@@ -203,23 +197,23 @@ final class StateModel:ObservableObject{
   guard let j=job,let msg=try? String(contentsOf:j.report,encoding:.utf8) else{return false}
   let lines=msg.trimmingCharacters(in:CharacterSet(charactersIn:"\u{feff}")).components(separatedBy:CharacterSet.newlines).filter{!$0.isEmpty}
   report=lines.dropFirst().joined(separator:"\n");waiting=false
-  guard lines.first=="OK",FileManager.default.fileExists(atPath:j.result.path) else{warning=lines.first ?? "未写入文件";return true}
+  guard lines.first=="OK",FileManager.default.fileExists(atPath:j.result.path) else{
+   warning=lines.first=="OK" ? "未写入文件，请查看转换记录。":(lines.first ?? "未写入文件")
+   NSApp.activate(ignoringOtherApps:true)
+   return true
+  }
   warning=""
   if !incoming{ receiveExport(j) }
   else{
    do{
     guard let pdf=CGPDFDocument(j.result as CFURL),pdf.numberOfPages==boards.count else{throw Issue("输出画板数量与源文件不符。")}
-    for (i,b) in boards.enumerated(){
-     if printMode,let p=PrintPlan(b){try p.verify(j.result,i+1,boards.count)}
-     else{
-      guard let rect=pdf.page(at:i+1)?.getBoxRect(.trimBox),abs(rect.width-(b["w"] as? Double ?? 0))<0.1,abs(rect.height-(b["h"] as? Double ?? 0))<0.1 else{throw Issue("第 \(i+1) 页画板尺寸不符。")}
-     }
-    }
+    let output=try canvas.resolve(boards)
+    for (i,p) in output.enumerated(){try p.verify(pdf,at:i+1)}
     report="已核对 \(boards.count) 个画板的尺寸"+(printMode ? "和四边 3 mm 出血":"")+"\n"+report
    }catch{warning=error.localizedDescription}
    refreshBoard()
   }
-  if incoming && !copying && warning.isEmpty{reusable=ReusableAI(j,bleed:printMode,outline:outline,report:lines.joined(separator:"\n"))}
+  if incoming && !copying && warning.isEmpty{reusable=ReusableAI(j,canvas:canvas,outline:outline,report:lines.joined(separator:"\n"))}
   var reveal=j.result
   if incoming && packing && warning.isEmpty{
    do{
@@ -262,9 +256,9 @@ struct MainView:View{
    HStack(spacing:11){
     Image(systemName:"square.3.layers.3d").font(.system(size:20,weight:.bold)).foregroundStyle(.white).frame(width:39,height:39).background(accent.gradient,in:RoundedRectangle(cornerRadius:11))
     Text("LayerPort").font(.system(size:23,weight:.bold,design:.rounded))
-    Text("0.7  BETA").font(.system(size:10,weight:.bold)).foregroundColor(accent).padding(5).background(pale,in:Capsule())
+    Text("0.8.1  BETA").font(.system(size:10,weight:.bold)).foregroundColor(accent).padding(5).background(pale,in:Capsule())
     Spacer()
-    Toggle("自动接收",isOn:$m.autoReceive).toggleStyle(.checkbox).help("接收桌面、下载和指定目录的新 LayerPort 0.7 交换文件")
+    Toggle("自动接收",isOn:$m.autoReceive).toggleStyle(.checkbox).help("接收桌面、下载和指定目录的新 LayerPort 0.7 / 0.8 交换文件")
     if m.autoReceive{
      HStack(spacing:8){
       Button(m.extraFolder?.lastPathComponent ?? "接收目录…"){if let u=choose(true,"同时接收此文件夹"){UserDefaults.standard.set(u,forKey:"receiveFolder");m.extraFolder=u}}
@@ -296,16 +290,17 @@ struct MainView:View{
       if let source=m.input?["sourceText"] as? Int,let live=m.input?["liveText"] as? Int{
        Label("原生文字 \(live) / \(source) 层",systemImage:"textformat").foregroundColor(live==source ? ink:.orange)
       }else{Label("文字优先保留为文本框",systemImage:"textformat")}
-      if m.printEligible,let plan=m.plan {
-       Toggle("原稿含 3 mm 出血",isOn:$m.printMode).toggleStyle(.checkbox).disabled(m.busy || m.waiting)
-        .onChange(of:m.printMode){_ in m.changed()}
-       if m.printMode {
-        Text(plan.description).font(.system(size:14,weight:.semibold)).foregroundColor(accent)
-        Text("10 px = 1 mm，四边各留 30 px").font(.system(size:12)).foregroundColor(.secondary)
-       }else{Text("原尺寸 · 1 px = 1 pt，无出血").font(.system(size:12)).foregroundColor(.secondary)}
+      if let page=m.outputPage {
+       HStack{
+        Label("画板尺寸",systemImage:"ruler").fontWeight(.semibold)
+        Spacer()
+        Button("调整尺寸…"){m.editingCanvas=true}.buttonStyle(.plain).foregroundColor(accent).disabled(m.busy || m.waiting)
+       }
+       Text(page.caption).font(.system(size:15,weight:.semibold)).monospacedDigit().foregroundColor(accent).lineLimit(1).minimumScaleFactor(0.8)
+       Text(m.printMode ? "原稿含四边各 3 mm 出血  ·  10 px/mm":"等比缩放至 "+CanvasUnit.number(page.scale*100,places:3)+"%  ·  无出血").font(.system(size:12)).foregroundColor(.secondary)
       }else{
-       Label("剪贴蒙版保留图层",systemImage:"rectangle.dashed")
-       Label("按含出血尺寸识别 A 系列",systemImage:"ruler")
+       Label("自动保留原图和剪贴蒙版",systemImage:"rectangle.dashed")
+       Label("导入后可调整画板尺寸和单位",systemImage:"ruler")
       }
       Divider()
       VStack(alignment:.leading,spacing:10){
@@ -328,13 +323,13 @@ struct MainView:View{
      }
      Spacer(minLength:3)
      if !m.report.isEmpty{Button("查看转换记录  ↗"){m.showReport=true}.buttonStyle(.plain).foregroundColor(accent)}
-     if let prior=m.reusable,prior.outline==m.outline,prior.bleed==m.printMode && !m.manual{
+     if let prior=m.reusable,prior.outline==m.outline,prior.canvas==m.canvas && !m.manual{
       Toggle("未改稿时复用已核验的 AI",isOn:$m.allowReuse).toggleStyle(.checkbox).disabled(m.busy || m.waiting)
      }
      if m.incoming && m.sourceURL != nil{Toggle("AI 存在交换文件旁边",isOn:$m.alongside).toggleStyle(.checkbox).disabled(m.busy || m.waiting)}
      Toggle("手动运行 AI 脚本",isOn:$m.manual).toggleStyle(.checkbox).disabled(m.busy)
      Button{m.go()}label:{Text(m.busy ? "正在处理…":m.incoming ? (m.input==nil ? "选择交换文件":m.packing ? "生成 AI 和供应商包":m.outline ? "生成转曲 AI":"生成可编辑 AI"):"导出当前画板").frame(maxWidth:.infinity)}.buttonStyle(LPButton(primary:true)).disabled(m.busy)
-    }.font(.system(size:13)).frame(width:265)
+    }.font(.system(size:13)).frame(width:282)
    }
    Divider()
    HStack{
@@ -346,6 +341,7 @@ struct MainView:View{
    }.frame(minHeight:32)
    }
   }.padding(24).frame(minWidth:830,minHeight:690).background(Color.white).foregroundColor(ink).preferredColorScheme(.light)
+   .sheet(isPresented:$m.editingCanvas){CanvasEditor(m:m)}
    .sheet(isPresented:$m.editingBrief){BriefEditor(m:m)}
    .onOpenURL{m.receive($0)}.onReceive(clock){_ in if m.waiting{m.check()}else{m.checkHandoff()}}
    .alert("一次性导入 Figma 插件",isPresented:$m.pluginHelp){Button("知道了"){} }message:{Text("在 Figma 桌面端打开一个设计文件。进入「插件 › 开发 › 从 manifest 导入插件」，选取 Finder 中的 manifest.json。之后即可运行 LayerPort。")}

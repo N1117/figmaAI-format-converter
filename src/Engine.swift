@@ -83,19 +83,25 @@ struct PrintPlan {
   guard abs(t.width/pt-widthMM)<0.01,abs(t.height/pt-heightMM)<0.01,margins.allSatisfy({abs($0/pt-Self.bleedMM)<0.01}) else{throw Issue("印刷检查未通过。请核对 AI 文档的画板尺寸和四边出血。")}
  }
 }
-func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=false,destination:URL?=nil)throws->Job{
+func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=false,destination:URL?=nil,canvas:CanvasOptions?=nil,automated:Bool=false)throws->Job{
  let fm=FileManager.default
  var d=input ?? ["source":"illustrator"]
  // Only the Mac save panel can provide an external destination.
  d.removeValue(forKey:"saveURL")
+ d["automated"]=automated
  d["outline"]=outline
  if let url=destination{
   guard url.isFileURL,!fm.fileExists(atPath:url.path),url.pathExtension==(input == nil ? "layerport":"ai") else{throw Issue("输出路径不可用或同名文件已存在。")}
   d["saveURL"]=url.absoluteString
  }
  d.removeValue(forKey:"printPlan")
+ d.removeValue(forKey:"outputScale")
  let plan=PrintPlan(input)
- if printMode ?? (input.map{pages($0).allSatisfy{PrintPlan($0)?.standard != nil}} ?? false) {
+ let automatic=printMode ?? (input.map{pages($0).allSatisfy{PrintPlan($0)?.standard != nil}} ?? false)
+ let sizing=canvas ?? CanvasOptions(bleed:automatic)
+ let output=try input.map{try sizing.resolve(pages($0))} ?? []
+ if let first=output.first {d["outputScale"]=first.scale}
+ if sizing.bleed {
   guard let plan=plan else{throw Issue("画框太小，扣除出血后画板不足 1 mm。")}
   d["printPlan"]=plan.settings
  }
@@ -123,6 +129,7 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
   guard count<10001,depth<96,let kind=a["kind"] as? String,["rect","ellipse","group","text","bitmap","svg"].contains(kind) else{ throw Issue("图层类型或数量超出当前支持范围。") }
   for k in ["x","y","w","h","alpha"]{guard let v=(a[k] as? NSNumber)?.doubleValue,abs(v)<=1000000 else{ throw Issue("图层位置无效。") }}
   for k in ["asset","fallbackAsset","native"]{a.removeValue(forKey:k)}
+  a["strokeBox"]=try strokeGeometry(a)
   if let clip=a["clip"] as? Obj{
    a["clip"]=try clipGeometry(clip)
    for key in ["x","y","w","h","radius"] {
@@ -143,7 +150,16 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
    a["rows"]=rows
    revised.append(String((a["name"] as? String ?? "文字").prefix(35))+" · 根据原稿还原 \(rows.count) 行可编辑文字")
   }
-  if kind=="text"{ addGradientSamples(&a);try composeStory(&a) }
+  if kind=="text"{
+   addGradientSamples(&a)
+   if hasMixedAlpha(a){
+    if proof==nil,let bytes=proofBytes{proof=ProofLayout(bytes,proofWidth)}
+    let sampled=proof?.backdrop(a)
+    try matchTextOpacity(&a,backdrop:sampled?.rgb ?? [128,128,128])
+    revised.append(String((a["name"] as? String ?? "文字").prefix(24))+" · 分段明暗已匹配原稿底色，保留单个文本框"+(sampled?.stable==true ? "":"，背景不均匀或透明，请校样"))
+   }
+   try composeStory(&a)
+  }
   if kind=="group"{
    guard let children=a["kids"] as? [Obj] else{throw Issue("图层组缺少内容。")}
    a["kids"]=try children.map{try node($0,depth:depth+1)}
@@ -176,7 +192,7 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
    proof=nil;proofBytes=raw;proofWidth=b["w"] as! Double
    let key=i==0 ? "source.png":"source-\(i).png"
    try raw.write(to:dir.child(key))
-   var page:Obj=["name":b["name"] as? String ?? "Artboard","w":proofWidth,"h":b["h"]!,"ref":true,
+   var page:Obj=["name":b["name"] as? String ?? "Artboard","w":proofWidth,"h":b["h"]!,"ref":true,"outputScale":output[i].scale,
                  "kids":try (b["kids"] as! [Obj]).map{try node($0,depth:0)}]
    if let live=b["liveText"] as? Int,let total=b["sourceText"] as? Int,(0...10000).contains(live),(0...10000).contains(total){nLive+=live;nTotal+=total}else{hasCounts=false}
    if printJob{

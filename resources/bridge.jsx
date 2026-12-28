@@ -5,7 +5,9 @@
  if(!setup)throw Error("Missing LayerPort configuration");
  var startedAt=new Date().getTime();
  var notes=[],W=setup.w,H=setup.h,old=app.userInteractionLevel,cs=app.coordinateSystem;
- var plan=setup.printPlan,scale=plan?plan.scale:1,bleed=plan?plan.bleed:0,proofScale=setup.source==='figma'?Math.min(1,4096/Math.max(W,H))/scale:1;
+ var plan=setup.printPlan,scale=setup.outputScale||(plan?plan.scale:1),bleed=plan?plan.bleed:0;
+ var separated=0,verifiedPens=0;
+ function boardScale(b){return b.outputScale||(plan?plan.scale:1)}
  var importedText=0,clipCount=0,joined=0,verified=0;
  // All Figma geometry, including global crop paths, uses the same outer origin.
  function scaleBox(z){
@@ -16,6 +18,8 @@
   var i;
   scaleBox(z);
   if(z.clip)scaleBox(z.clip);
+  if(z.strokeBox)scaleBox(z.strokeBox);
+  if(z.dash)for(i=0;i<z.dash.length;i++)z.dash[i]*=scale;
   if(z.kids)for(i=0;i<z.kids.length;i++)scaleNode(z.kids[i]);
   if(z.rows)for(i=0;i<z.rows.length;i++)scaleBox(z.rows[i]);
   if(z.runs)for(i=0;i<z.runs.length;i++){z.runs[i].size*=scale;z.runs[i].leading*=scale}
@@ -74,44 +78,119 @@
   if(!miss[k]){notes.push('字体替换 · '+r.family+' '+r.style);miss[k]=true}
   return fonts[k]=byFamily['f'+key(r.family)]||all[0];
  }
- function style(a,r){
+ // In an ongoing Illustrator session, recently closed documents can
+ // invalidate ExtendScript's attribute handles. Resolve them inside each
+ // operation. Only retry MRAP, and never create a second text frame.
+ function isMRAP(e){return e.number===1346458189||/MRAP|1346458189/.test(String(e))}
+ var checkedRuns=0,retriedOps=0;
+ function refreshEngine(){
+  if(typeof $.gc==='function'){$.gc();$.gc()}
+ }
+ function withTextRetry(action){
+  for(var attempt=0;;attempt++){
+   try{
+    action();
+    if(attempt)retriedOps++;
+    return;
+   }catch(e){
+    if(!isMRAP(e)||attempt>=63)throw e;
+    if(attempt===0){dst.activate();dst.selection=null;app.redraw()}
+    if(attempt===3||attempt===31)refreshEngine();
+   }
+  }
+ }
+ function sameRGB(color,c){
+  return color&&color.typename==='RGBColor'&&Math.abs(color.red-c[0])<1.01&&Math.abs(color.green-c[1])<1.01&&Math.abs(color.blue-c[2])<1.01;
+ }
+ function applyRun(tf,r,start,end,whole){
+  if(end<=start)return;
   var font=findFont(r);
   typefaces[font.name]={family:String(font.family),style:String(font.style),name:String(font.name)};
-  a.textFont=font;a.size=r.size;a.fillColor=col(r.fill);
-  a.autoLeading=false;a.leading=r.leading;a.tracking=Math.round(r.tracking||0);
+  function style(a){
+   a.textFont=font;
+   a.size=r.size;
+   a.fillColor=col(r.fill);
+   a.autoLeading=false;
+   a.leading=r.leading;
+   a.tracking=Math.round(r.tracking||0);
+  }
+  withTextRetry(function(){
+   var range=tf.textRange,i;
+   if(!whole){range.start=start;range.end=end}
+   if(whole||range.length===end-start)style(range.characterAttributes);
+   else for(i=start;i<end;i++)style(tf.characters[i].characterAttributes);
+   var check=tf.characters[start].characterAttributes;
+   if(!check.textFont||check.textFont.name!==font.name||!(Math.abs(check.size-r.size)<.015)||!sameRGB(check.fillColor,r.fill)){
+    throw Error('文字样式未生效 · '+font.name+' '+r.size+' pt');
+   }
+  });
+  checkedRuns++;
  }
- var dst,L,T,skipped=[],nativeCount=0,svgCount=0;
+ function tint(tf,i,rgb){
+  withTextRetry(function(){
+   tf.characters[i].characterAttributes.fillColor=col(rgb);
+   if(!sameRGB(tf.characters[i].characterAttributes.fillColor,rgb))throw Error('渐变文字颜色未生效');
+  });
+ }
+ var dst,L,T,skipped=[],checks=[],nativeCount=0,svgCount=0;
  function label(z){return String(z.name||z.kind).slice(0,128)}
+ function paragraphSpacing(tf,value){
+  // Point text already uses zero paragraph spacing in a new document.
+  // On AI 29 even a redundant write can raise MRAP. Read a fresh object
+  // for every operation, before styling any characters.
+  if(value.indexOf('\r')>=0){
+   try{
+    if(tf.textRange.paragraphAttributes.spaceBefore)tf.textRange.paragraphAttributes.spaceBefore=0;
+    if(tf.textRange.paragraphAttributes.spaceAfter)tf.textRange.paragraphAttributes.spaceAfter=0;
+   }catch(e){
+    if(!isMRAP(e))throw e;
+    // Illustrator forced line breaks use the supplied leading within one
+    // paragraph. They preserve the UTF-16 offsets of the original returns.
+    tf.contents=value.replace(/\r/g,'\u0003');
+    notes.push(tf.name+' · 使用段内换行保留原行距');
+   }
+  }
+ }
+ function paragraphAlignment(tf,justify){
+  withTextRetry(function(){
+   tf.textRange.paragraphAttributes.justification=justify;
+   if(tf.paragraphs[0].paragraphAttributes.justification!=justify)throw Error('段落对齐未生效');
+  });
+ }
+ function normalizedLines(s){return s.replace(/\r\n|[\n\u0003]/g,'\r')}
  function story(parent,z){
   var first=z.rows&&z.rows.length?z.rows[0]:null;
   var x=L+z.x+(first?first.x:0),y=T-z.y-(first?first.y:0);
   var value=String(z.value).replace(/\r\n|\n/g,'\r');
   if(first&&z.joined&&(z.align==='CENTER'||z.align==='RIGHT'))x=L+z.x+z.w*(z.align==='CENTER'?0.5:1);
-  var tf=parent.textFrames.pointText([x,y]),rr=z.runs,i,r,range,at,end,j;
-  tf.contents=value;tf.name=label(z);var n=tf.characters.length;
-  style(tf.textRange.characterAttributes,rr[0]);
+  var tf=parent.textFrames.pointText([x,y]),rr=z.runs,i,r,at,end,j;
+  tf.contents=value;tf.name=label(z);
+  paragraphSpacing(tf,value);
+  var n=tf.characters.length;
+  applyRun(tf,rr[0],0,n,true);
   // Illustrator versions differ in how non-BMP characters are counted.
   var compactChars=n!==value.length;
   function idx(pos){return compactChars?value.slice(0,pos).replace(/[\ud800-\udbff][\udc00-\udfff]/g,'_').length:pos}
   for(i=1;i<rr.length;i++){
    r=rr[i];at=idx(r.start);end=Math.min(n,idx(r.end));if(at>=end)continue;
-   try{
-    range=tf.textRange;range.start=at;range.end=end;
-    if(range.length!==end-at)throw Error('range');
-    style(range.characterAttributes,r);
-   }catch(_){for(j=at;j<end;j++)style(tf.characters[j].characterAttributes,r)}
+   applyRun(tf,r,at,end,false);
   }
-  if(z.samples)for(j in z.samples)if(z.samples.hasOwnProperty(j)&&idx(+j)<n)tf.characters[idx(+j)].characterAttributes.fillColor=col(z.samples[j]);
-  if(z.stroke&&z.weight){tf.textRange.characterAttributes.strokeColor=col(z.stroke);tf.textRange.characterAttributes.strokeWeight=z.weight}
-  var pa=tf.textRange.paragraphAttributes;
-  pa.spaceBefore=0;pa.spaceAfter=0;
-  if(z.joined)joined++;
+  if(z.samples)for(j in z.samples)if(z.samples.hasOwnProperty(j)&&idx(+j)<n)tint(tf,idx(+j),z.samples[j]);
+  if(z.stroke&&z.weight){
+   withTextRetry(function(){
+    tf.textRange.characterAttributes.strokeColor=col(z.stroke);
+    tf.textRange.characterAttributes.strokeWeight=z.weight;
+    var attr=tf.textRange.characterAttributes;
+    if(!sameRGB(attr.strokeColor,z.stroke)||!(Math.abs(attr.strokeWeight-z.weight)<.005))throw Error('文字描边未生效');
+   });
+  }
   if((!first||z.joined)&&(z.align==='CENTER'||z.align==='RIGHT')){
-   pa.justification=z.align==='CENTER'?Justification.CENTER:Justification.RIGHT;
+   paragraphAlignment(tf,z.align==='CENTER'?Justification.CENTER:Justification.RIGHT);
   }
   if(!first){tf.left=L+z.x;tf.top=T-z.y}
-  tf.opacity=100*z.alpha*(rr[0].fill.length>3?rr[0].fill[3]:1);
-  if(tf.contents.replace(/\s/g,'')!==value.replace(/\s/g,''))throw Error('文字内容不完整');
+  tf.opacity=100*z.alpha*alpha(rr[0].fill);
+  if(normalizedLines(tf.contents)!==normalizedLines(value))throw Error('文字内容或换行不完整');
+  if(z.joined)joined++;
   return tf;
  }
  function makeClip(g,c){
@@ -132,7 +211,7 @@
    p.stroked=false;p.filled=false;root.name='LayerPort · 矢量蒙版';
    root.zOrder(ZOrderMethod.BRINGTOFRONT);p.clipping=true;g.clipped=true;clipCount++;return;
   }
-  if(c.ellipse)p=g.pathItems.ellipse(top,left,w,h);
+  if(c.ellipse||(rad>0&&Math.abs(w-h)<0.0001&&Math.abs(2*rad-w)<0.0001))p=g.pathItems.ellipse(top,left,w,h);
   else if(rad>0)p=g.pathItems.roundedRectangle(top,left,w,h,rad,rad);
   else p=g.pathItems.rectangle(top,left,w,h);
   p.name=c.ellipse?'LayerPort · 椭圆蒙版':'LayerPort · 裁切边界';p.filled=false;p.stroked=false;
@@ -165,8 +244,8 @@
    obj.stroked=!!d.stroke;
    if(d.stroke){
     obj.strokeColor=col(d.stroke);obj.strokeWidth=d.width*scale;
-    obj.strokeCap=d.cap==='round'?StrokeCap.ROUNDENDCAP:d.cap==='square'?StrokeCap.PROJECTINGENDCAP:StrokeCap.BUTTENDCAP;
-    obj.strokeJoin=d.join==='round'?StrokeJoin.ROUNDENDJOIN:d.join==='bevel'?StrokeJoin.BEVELENDJOIN:StrokeJoin.MITERENDJOIN;
+    obj.strokeCap=capFor(d.cap);
+    obj.strokeJoin=joinFor(d.join);
    }
    bounds(root,z,x,y);
    root.opacity=100*z.alpha*d.opacity;root.name=label(z);
@@ -197,8 +276,59 @@
    try{dst.activate();dst.selection=null}catch(_){}
   }
  }
+ function alpha(c){return c&&c.length>3?Math.max(0,Math.min(1,c[3])):1}
+ function contour(parent,kind,b){
+  var x=L+b.x,y=T-b.y,w=b.w,h=b.h,rad=Math.max(0,Math.min(w/2,h/2,b.radius||0));
+  if(kind==='ellipse'||(rad>0&&Math.abs(w-h)<0.0001&&Math.abs(2*rad-w)<0.0001))return parent.pathItems.ellipse(y,x,w,h);
+  if(rad>0)return parent.pathItems.roundedRectangle(y,x,w,h,rad,rad);
+  return parent.pathItems.rectangle(y,x,w,h);
+ }
+ function capFor(cap){
+  if(cap==='round'||cap==='ROUND')return StrokeCap.ROUNDENDCAP;
+  if(cap==='square'||cap==='SQUARE')return StrokeCap.PROJECTINGENDCAP;
+  return StrokeCap.BUTTENDCAP;
+ }
+ function joinFor(join){
+  if(join==='round'||join==='ROUND')return StrokeJoin.ROUNDENDJOIN;
+  if(join==='bevel'||join==='BEVEL')return StrokeJoin.BEVELENDJOIN;
+  return StrokeJoin.MITERENDJOIN;
+ }
+ function border(parent,z,opacity){
+  var box=z.strokeBox,p=contour(parent,z.kind,box),weight=z.weight;
+  try{
+   if(box.solid){
+    p.stroked=false;p.filled=true;p.fillColor=col(z.stroke);
+    notes.push(label(z)+' · 内描边已覆盖整个形状，保留为矢量填色');
+   }else{
+    p.filled=false;p.stroked=true;p.strokeWidth=weight;p.strokeColor=col(z.stroke);
+    p.strokeCap=capFor(z.cap);p.strokeJoin=joinFor(z.join);
+    if(z.dash&&z.dash.length)p.strokeDashes=z.dash;
+   }
+   p.opacity=100*opacity*alpha(z.stroke);
+   // Read back the actual Illustrator centerline, not just the input record.
+   var r=p.geometricBounds,left=L+box.x,top=T-box.y;
+   var delta=Math.max(Math.abs(r[0]-left),Math.abs(r[1]-top),Math.abs(r[2]-left-box.w),Math.abs(r[3]-top+box.h));
+   if(delta>0.015||(!box.solid&&Math.abs(p.strokeWidth-weight)>.005)||Math.abs(p.opacity-100*opacity*alpha(z.stroke))>.02)throw Error('描边线宽、位置或透明度不符');
+   verifiedPens++;return p;
+  }catch(err){try{p.remove()}catch(ignore){}throw err}
+ }
+ function shape(parent,z){
+  // A filled Figma shape always spans its original bounds. The stroke has
+  // its own offset and opacity. Apply the node opacity to the pair once.
+  if(z.strokeBox&&!z.fill){var lone=border(parent,z,z.alpha);lone.name=label(z);return}
+  var g=z.strokeBox?parent.groupItems.add():null;
+  try{
+   var fill=contour(g||parent,z.kind,z);fill.stroked=false;fill.filled=!!z.fill;
+   if(z.fill)fill.fillColor=col(z.fill);
+   if(g){
+    fill.opacity=100*alpha(z.fill);fill.name='填充';
+    var pen=border(g,z,1);pen.name='描边';pen.zOrder(ZOrderMethod.BRINGTOFRONT);
+    g.name=label(z);g.opacity=100*z.alpha;separated++;
+   }else{fill.opacity=100*z.alpha*alpha(z.fill);fill.name=label(z)}
+  }catch(err){if(g)try{g.remove()}catch(ignore){}throw err}
+ }
  function put(parent,z){
-  var p,i,r,q,g,items,pen,x=L+z.x,y=T-z.y;
+  var p,i,x=L+z.x,y=T-z.y;
   if(z.kind==='group'){
    p=parent.groupItems.add();for(i=0;i<z.kids.length;i++)safePut(p,z.kids[i]);
    if(z.clip)makeClip(p,z.clip);
@@ -212,18 +342,7 @@
   }else if(z.kind==='svg'){
    vector(parent,z,x,y);return;
   }else{
-   pen=z.stroke?z.weight:0;
-   var off=(z.align==='INSIDE'?1:z.align==='OUTSIDE'?-1:0)*pen/2;
-   var w=Math.max(.01,z.w-2*off),h=Math.max(.01,z.h-2*off);
-   x+=off;y-=off;
-   var rad=Math.max(0,Math.min(w/2,h/2,(z.radius||0)-off));
-   if(z.kind==='ellipse')p=parent.pathItems.ellipse(y,x,w,h);
-   else if(rad>0&&z.radius)p=parent.pathItems.roundedRectangle(y,x,w,h,rad,rad);
-   else p=parent.pathItems.rectangle(y,x,w,h);
-   p.filled=!!z.fill;if(z.fill)p.fillColor=col(z.fill);
-   p.stroked=!!z.stroke;if(z.stroke){p.strokeWidth=pen;p.strokeColor=col(z.stroke)}
-   if(z.fill&&z.stroke&&z.fill[3]!==z.stroke[3])notes.push(z.name+' · 填充和描边透明度不同');
-   var c=z.fill||z.stroke;if(c&&c.length>3)z.alpha*=c[3];
+   shape(parent,z);return;
   }
   p.name=label(z);p.opacity=100*z.alpha;
   if(z.kind==='group'&&z.hiddenSource===true)p.hidden=true;
@@ -244,6 +363,7 @@
   if(list.length!==dst.textFrames.length)throw Error('文本框数量变化');
  }
  function importDoc(){
+  refreshEngine();
   var target=setup.saveURL?new File(setup.saveURL):file('Illustrator.ai');if(target.exists||file("Partial.ai").exists)throw Error('目标 AI 已存在，请从 Mac 应用重新生成任务。');
   if(plan){
    // Illustrator 29 can silently ignore DocumentPreset.documentBleedOffsetRect.
@@ -253,7 +373,7 @@
    var prior=app.documents.length;
    dst=app.open(blank);
    if(app.documents.length<=prior||dst.pageItems.length||dst.artboards.length!==1||dst.layers.length!==1||dst.documentColorSpace!==DocumentColorSpace.RGB)throw Error('需要未打开的空白 RGB 模板');
-  }else dst=app.documents.add(DocumentColorSpace.RGB,W,H);
+  }else dst=app.documents.add(DocumentColorSpace.RGB,W*scale,H*scale);
   var openedAt=new Date().getTime();
   var boards=setup.boards||[setup],N=boards.length;
   var home=dst.artboards[0].artboardRect,cx=(home[0]+home[2])/2,cy=(home[1]+home[3])/2;
@@ -261,18 +381,18 @@
   // Plan the entire arrangement before creating objects. The origin is at
   // the outside of the bleed; only the artboard rectangle is inset.
   for(ix=0;ix<N;ix++){
-   spanX=Math.max(spanX,boards[ix].w*scale);
-   spanY=Math.max(spanY,boards[ix].h*scale);
+   spanX=Math.max(spanX,boards[ix].w*boardScale(boards[ix]));
+   spanY=Math.max(spanY,boards[ix].h*boardScale(boards[ix]));
   }
-  cols=Math.max(1,Math.min(N,Math.ceil(Math.sqrt(N*spanY/spanX)),Math.floor((16000+gap)/(spanX+gap))));
+  cols=Math.max(1,Math.min(N,Math.ceil(Math.sqrt(N*spanY/spanX)),Math.floor((16000.000001+gap)/(spanX+gap))));
   var rows=Math.ceil(N/cols);
-  while(rows*spanY+(rows-1)*gap>16000&&cols<N&&(cols+1)*(spanX+gap)-gap<=16000){cols++;rows=Math.ceil(N/cols)}
+  while(rows*spanY+(rows-1)*gap>16000.000001&&cols<N&&(cols+1)*(spanX+gap)-gap<=16000.000001){cols++;rows=Math.ceil(N/cols)}
   var totalW=cols*(spanX+gap)-gap;totalH=rows*(spanY+gap)-gap;
-  if(totalW>16000||totalH>16000)throw Error('画板组合超过 AI 画布范围，请减少画板或启用印刷尺寸。');
+  if(totalW>16000.000001||totalH>16000.000001)throw Error('画板组合超过 AI 画布范围，请减少画板数量或调小尺寸。');
   var layer=dst.layers[0];layer.name='Editable · 可编辑';
   var seen={};
   for(ix=0;ix<N;ix++){
-   var current=boards[ix];W=current.w*scale;H=current.h*scale;
+   var current=boards[ix];scale=boardScale(current);W=current.w*scale;H=current.h*scale;
    L=cx-totalW/2+(ix%cols)*(spanX+gap);T=cy+totalH/2-Math.floor(ix/cols)*(spanY+gap);
    var boundsAB=[L+bleed,T-bleed,L+W-bleed,T-H+bleed];
    var ab=ix?dst.artboards.add(boundsAB):dst.artboards[0];if(!ix)ab.artboardRect=boundsAB;
@@ -284,7 +404,7 @@
    notes.push('画板 '+tag+' · '+(plan?((W-bleed*2)*25.4/72).toFixed(2)+' × '+((H-bleed*2)*25.4/72).toFixed(2)+' mm · 四边出血 3 mm':W+' × '+H+' pt'));
    var parent=layer;if(N>1){parent=layer.groupItems.add();parent.name=tag}
    for(var i=0;i<current.kids.length;i++){
-    var top=current.kids[i];if(plan)scaleNode(top);
+    var top=current.kids[i];if(scale!==1)scaleNode(top);
     if((plan||N>1)&&top.kind==='group'&&!top.clip&&Math.abs(top.x)<.01&&Math.abs(top.y)<.01&&Math.abs(top.w-W)<.01&&Math.abs(top.h-H)<.01)
      top.clip={x:0,y:0,w:W,h:H,radius:0};
     safePut(parent,top);
@@ -292,12 +412,13 @@
   }
   dst.artboards.setActiveArtboardIndex(0);dst.selection=null;
   var populatedAt=new Date().getTime();
-  try{checkType()}catch(e){skipped.push('文字校验 · '+e+' ('+e.line+')')}
-  if(typeof setup.liveText==='number'&&importedText!==setup.liveText)skipped.push('输入文字层未全部生成');
+  try{checkType()}catch(e){checks.push('文字校验 · '+e+' ('+e.line+')')}
+  if(typeof setup.liveText==='number'&&importedText!==setup.liveText)checks.push('原生文字核对未通过 · '+importedText+' / '+setup.liveText);
   notes.push('文字图层 '+importedText+' / '+(typeof setup.sourceText==='number'?setup.sourceText:'未知')+' · 多行文本 '+joined+' · 裁切组 '+clipCount);
   notes.push('副本试改通过 '+verified+' / '+dst.textFrames.length+' 个文本框');
+  notes.push('字体、字号与填色复核 '+checkedRuns+' 处 · 重试 '+retriedOps+' 处');
   write(file('fonts.json'),json(typefaces));
-  if(setup.outline&&!skipped.length){
+  if(setup.outline&&!skipped.length&&!checks.length){
    var originalCount=dst.textFrames.length;
    for(var t=originalCount-1;t>=0;t--){
     var editable=dst.textFrames[t],name=editable.name;
@@ -312,17 +433,18 @@
    var ref=dst.layers.add();ref.name='Reference · 原稿对照';
    for(ix=0;ix<N;ix++){
     L=rects[ix][0];T=rects[ix][1];
-    put(ref,{kind:'bitmap',asset:ix?'source-'+ix+'.png':'source.png',w:boards[ix].w*scale,h:boards[ix].h*scale,x:0,y:0,name:boards[ix].name,alpha:1});
+    put(ref,{kind:'bitmap',asset:ix?'source-'+ix+'.png':'source.png',w:boards[ix].w*boardScale(boards[ix]),h:boards[ix].h*boardScale(boards[ix]),x:0,y:0,name:boards[ix].name,alpha:1});
    }
    dst.selection=null;dst.activeLayer=layer;ref.visible=false;ref.locked=true;
   }
   var opt=new IllustratorSaveOptions();opt.pdfCompatible=true;opt.embedLinkedFiles=true;
-  if(dst.placedItems.length!==0)skipped.push('尚有外部链接，未生成交付版');
+  if(dst.placedItems.length!==0)checks.push('尚有外部链接，未生成交付版');
   notes.push('外部链接 '+dst.placedItems.length+' · 图片已嵌入');
-  notes.push('原生矢量 '+nativeCount+' · SVG 组 '+svgCount);
-  if(skipped.length){
-   target=file('Partial.ai');notes.push('⚠ 未完整转换：'+skipped.join(' / '));
-  }
+  notes.push('原生矢量 '+nativeCount+' · SVG 组 '+svgCount+' · 独立填充与描边 '+separated+' 组 · 描边复核 '+verifiedPens+' 条');
+  var incomplete=skipped.length||checks.length;
+  if(incomplete)target=file('Partial.ai');
+  if(skipped.length)notes.push('⚠ 对象转换失败 · '+skipped.join(' / '));
+  if(checks.length)notes.push('⚠ 校验未通过 · '+checks.join(' / '));
   var saveStart=new Date().getTime();
   dst.saveAs(target,opt);
   var saveEnd=new Date().getTime();
@@ -330,7 +452,7 @@
   // The Mac renders the actual saved PDF-compatible pages (including bleed).
   notes.push('耗时（毫秒）新建 '+(openedAt-startedAt)+' · 重建 '+(populatedAt-openedAt)+' · 文字检查 '+(checkedAt-populatedAt)+' · 对照图 '+(saveStart-checkedAt)+' · 存盘 '+(saveEnd-saveStart));
   notes.push('AI 文本框 '+dst.textFrames.length+' · 路径 '+dst.pathItems.length+' · 位图（含对照层） '+dst.rasterItems.length);
-  if(skipped.length)throw Error('有 '+skipped.length+' 个对象未生成，已将其它图层保存为 Partial.ai，请查看转换记录');
+  if(incomplete)throw Error((skipped.length?skipped.length+' 个对象转换失败':'文件校验未通过')+'，已保存 Partial.ai。请查看转换记录');
  }
  function rgb(c){
   if(!c||c.typename==='NoColor')return null;
@@ -486,6 +608,8 @@
  finally{app.userInteractionLevel=old;app.coordinateSystem=cs}
  notes.push('Illustrator 用时 '+((new Date().getTime()-startedAt)/1000).toFixed(2)+' s');
  write(file('report.txt'),[result].concat(setup.notes||[]).concat(notes).join('\n'));
- if(result!=='OK')alert('LayerPort\n'+result);
+ // Automated jobs return to the Mac app, which shows the saved report.
+ // A modal Illustrator alert would block the app's synchronous Apple event.
+ if(result!=='OK'&&!setup.automated)alert('LayerPort\n'+result);
  return result;
 })();
