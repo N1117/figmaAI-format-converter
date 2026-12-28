@@ -1,0 +1,59 @@
+name: Publish LayerPort 0.9 preview
+on:
+  push:
+    branches: ['archive-mac-0.9-preview']
+    paths: ['.github/workflows/publish-layerport-09.yml']
+permissions: {}
+jobs:
+  publish:
+    if: github.repository == 'N1117/figmaAI-format-converter' && github.event.before == '4705cea8c3470e14fc4002a1fb750b2c207c6f3c'
+    permissions:
+      contents: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    steps:
+      - uses: actions/checkout@v6
+      - name: Check original application and Git history
+        run: |
+          set -euo pipefail
+          base64 --decode LayerPort-0.9.bundle.b64 > source.bundle
+          cat LayerPort-0.9-Mac.part{1,2}.b64 | base64 --decode > LayerPort-0.9-Preview-Mac.zip
+          echo 'f4bff1b5e89ef00ab5ba65f199c41a3ac50af8114e376af9a35f877d4785d803  source.bundle' | sha256sum --check
+          echo 'ad627c1cc349f3ab5be54dbe193be049509454f635f26968c9b04e0560f821a7  LayerPort-0.9-Preview-Mac.zip' | sha256sum --check
+          unzip -tq LayerPort-0.9-Preview-Mac.zip
+          git bundle verify source.bundle
+          git fetch --no-tags "$PWD/source.bundle" refs/heads/preview/0.9:refs/heads/preview/0.9
+          test "$(git rev-parse refs/heads/preview/0.9)" = '7b00165bc0cd24ef391731d9cefcccae6646e35d'
+          git tag v0.9.0-preview.1 refs/heads/preview/0.9
+      - name: Publish the verified build and its source
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_NOTES: |-
+            **下载下方 Assets 中的 `LayerPort-0.9-Preview-Mac.zip`，解压后打开 LayerPort.app。** GitHub 自动生成的 Source code 是源码备份。
+
+            适用环境为 Apple 芯片 Mac、macOS 13 或更新版本、Figma 桌面版和 Adobe Illustrator。
+
+            ### 首次使用
+
+            1. 退出其他版本的 LayerPort，打开此版本。在首页点击「安装插件」。
+            2. 在 Figma 的「插件 → 开发 → 从 manifest 导入插件」中选择刚刚定位的 `manifest.json`。已安装 0.8 插件可直接使用。
+            3. 选择画框导出，在 LayerPort 确认画板尺寸和文字状态，点击「生成 AI」。
+
+            ### 这版有什么变化
+
+            - 加大画稿预览，生成后可放大查看结果并与原稿对照。
+            - 同比例画板可统一改尺寸，支持像素、毫米、厘米换算。
+            - 支持保留可编辑文字和转曲。自动保留支持的原图与剪贴蒙版。
+            - 包含 0.8.1 的 Illustrator 文字写入与失败计数修复。
+
+            这是内部预览版，使用本地临时签名，未经过 Apple 公证。输出为 RGB，送印前请复核成品尺寸、出血、字体和颜色。
+
+            [源码与恢复说明](https://github.com/N1117/figmaAI-format-converter/blob/v0.9.0-preview.1/README.md) · 源码版本 `7b00165`
+
+            Mac ZIP 的 SHA-256 为 `ad627c1cc349f3ab5be54dbe193be049509454f635f26968c9b04e0560f821a7`。
+        run: |
+          set -euo pipefail
+          git push --atomic origin refs/heads/preview/0.9 refs/tags/v0.9.0-preview.1
+          gh release create v0.9.0-preview.1 LayerPort-0.9-Preview-Mac.zip --verify-tag --prerelease --title 'LayerPort 0.9 预览版 · Mac' --notes "$RELEASE_NOTES"
+          gh release download v0.9.0-preview.1 --pattern 'LayerPort-0.9-Preview-Mac.zip' --dir verify
+          echo 'ad627c1cc349f3ab5be54dbe193be049509454f635f26968c9b04e0560f821a7  verify/LayerPort-0.9-Preview-Mac.zip' | sha256sum --check
