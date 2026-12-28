@@ -1,8 +1,16 @@
-# figmaAI格式转化 · LayerPort 0.8.1
+# LayerPort 0.9 预览版 · Figma ↔ Illustrator
 
 Apple Silicon · macOS 13+ · Figma Desktop · Adobe Illustrator
 
-This development branch builds on the 0.7 release. Run `bash tests/check.sh` with Xcode Command Line Tools and Node.js, then `bash build.sh`. The ad hoc signed product is `build/fixed/LayerPort.app`. Register `plugin/manifest.json` once in Figma Desktop. See 使用说明.txt for operation and limitations.
+下载安装包后解压并打开 LayerPort.app。已有 Figma 0.8 插件的用户可直接使用。首次使用时，点「安装插件」，在 Figma 桌面版的「插件 → 开发 → 从 manifest 导入插件」中选择应用定位的 manifest.json。详见 [预览版使用说明](preview/使用说明.txt)。
+
+To build from source, install Xcode Command Line Tools and Node.js. Run `bash tests/check.sh` followed by `bash preview/build.sh` for the 0.9 preview. To build the 0.8.1 interface, run `bash build.sh` and use `build/fixed/LayerPort.app`. Both builds use local ad hoc signatures. The application has not been notarized for external distribution.
+
+## Desktop preview
+
+Run `bash preview/build.sh` to build `build/light/LayerPort.app` independently. This 0.9 preview shares the 0.8.1 document model, Illustrator bridge and Figma 0.8 plugin. Run one edition at a time because both editions accept the same handoff tickets and share user defaults. Normal builds retain the 0.8.1 window.
+
+The preview offers an import screen, a canvas with sizing and type controls, and a zoomable proof of the PDF-compatible saved AI page. The comparison grid uses the source thumbnail resolution. Its pixel difference count does not measure the number of incorrect layers. Details are available from the file info button before generation and the status row afterwards.
 
 ## Data handling
 

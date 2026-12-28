@@ -247,6 +247,7 @@ struct LPButton:ButtonStyle{
    .foregroundColor(primary ? .white:accent).background(primary ? accent:pale,in:RoundedRectangle(cornerRadius:9)).opacity(configuration.isPressed ? 0.68:1)
  }
 }
+#if !LIGHT_UI
 struct MainView:View{
  @StateObject var m=StateModel()
  @State var over=false
@@ -382,3 +383,4 @@ struct MainView:View{
 @main struct LayerPortApp:App{
  var body:some Scene{Window("LayerPort",id:"main"){MainView()}.defaultSize(width:910,height:740).windowResizability(.contentMinSize)}
 }
+#endif
