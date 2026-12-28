@@ -6,7 +6,9 @@
 
 ## 使用新版
 
-向项目维护者获取 **`LayerPort-0.9-Preview-Mac.zip`**。仓库的 **Code → Download ZIP** 用于恢复源码。
+**[下载 LayerPort 0.9 预览版（Mac ZIP）](https://github.com/N1117/figmaAI-format-converter/releases/download/v0.9.0-preview.1/LayerPort-0.9-Preview-Mac.zip)**　·　[查看安装说明和版本记录](https://github.com/N1117/figmaAI-format-converter/releases/tag/v0.9.0-preview.1)
+
+安装包名为 `LayerPort-0.9-Preview-Mac.zip`，内含应用、Figma 插件与简明说明。
 
 1. 安装 Figma 桌面版和 Adobe Illustrator。退出旧版 LayerPort，解压后打开 LayerPort.app。
 2. 首次使用时点击「安装插件」，在 Figma 的「插件 → 开发 → 从 manifest 导入插件」中选取应用定位的 `manifest.json`。已安装 0.8 插件可沿用。
@@ -22,6 +24,8 @@ SHA-256  `ad627c1cc349f3ab5be54dbe193be049509454f635f26968c9b04e0560f821a7`
 </details>
 
 ## 源码与版本记录
+
+[浏览 0.9 源码](https://github.com/N1117/figmaAI-format-converter/tree/v0.9.0-preview.1)　·　[查看全部发布版本](https://github.com/N1117/figmaAI-format-converter/releases)
 
 `LayerPort-0.9.bundle.b64` 包含 Git 历史、插件、应用源码、Illustrator 脚本、模板和测试。未附带实际设计稿或个人字体。
 
