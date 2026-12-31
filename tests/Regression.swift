@@ -5,6 +5,9 @@ import Foundation
   precondition(simple?["stroke"] as? [Int] == [83,84,86])
   let data=vectorSpec(#"<svg><path d="M0 0h4v4h-4Z M1 1 Q0 1 2 2T3 3Z" fill-rule="evenodd" fill="black"/></svg>"#)
   precondition((data?["parts"] as? [Obj])?.count == 2)
+  let fit=vectorSpec(#"<svg><path d="M4 1H14V6H4Z M6 2H8V4Z" fill="black"/></svg>"#,fit:CGSize(width:20,height:10))!
+  let flat=fit["parts"] as! [Obj],inner=flat[1]["knots"] as! [[Double]]
+  precondition(fit["fitted"] as? Bool==true && inner[0][0]==4 && inner[0][1]==2 && inner[1][0]==8)
   precondition(vectorSpec(#"<svg><path d="M1 2A2 1 0 0 0 2 1Z" /></svg>"#)==nil)
   let src=URL(fileURLWithPath:"resources/Demo.layerport")
   var input=try loadDoc(src)

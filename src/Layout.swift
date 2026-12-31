@@ -17,11 +17,15 @@ struct ProofLayout{
   }
   guard ok else{return nil};data=rgba
  }
- func ink(_ x:Double,_ y:Double,_ w:Double,_ h:Double,_ size:Double)->[CGRect]{
+ func ink(_ x:Double,_ y:Double,_ w:Double,_ h:Double,_ size:Double,leading:Double?=nil)->[CGRect]{
   let l=max(0,Int(x*scale)),r=min(width,Int((x+w)*scale)),t=max(0,Int(y*scale)),b=min(height,Int((y+h)*scale))
   guard r>l,t<b,(r-l)*(b-t)<8000000 else{return []}
   let bg=4*(width*t+l)
   var rows=[CGRect]()
+  // Diacritics can sit as close to the preceding line as to their own
+  // capitals. Keep a clear gap at a known line boundary, even if narrow.
+  let step=leading ?? 0
+  let grid=step>=size && step<=size*2 && h>=step*1.8 && abs(h/step-(h/step).rounded())<0.08
   for v in t..<b{
    var lo=r,hi=l-1,n=0
    for u in l..<r{
@@ -33,7 +37,11 @@ struct ProofLayout{
    if Double(n)>Double(r-l)*0.95{return []}
    if lo<=hi{
     let a=CGRect(x:Double(lo)/scale-x,y:Double(v)/scale-y,width:Double(hi-lo+1)/scale,height:1/scale)
-    if let last=rows.last,a.minY-last.maxY<=size*0.15{rows[rows.count-1]=last.union(a)}else{rows.append(a)}
+    if let last=rows.last,a.minY-last.maxY<=size*0.15{
+     let boundary=grid && a.minY-last.maxY>0.5/scale && last.height>size*0.65 &&
+       abs(a.minY-step*Double(rows.count))<step*0.12
+     if boundary{rows.append(a)}else{rows[rows.count-1]=last.union(a)}
+    }else{rows.append(a)}
    }
   }
   return rows
@@ -43,7 +51,7 @@ struct ProofLayout{
     let size=runs.first?["size"] as? Double,size.isFinite,size*scale>=10,
     let x=a["x"] as? Double,let y=a["y"] as? Double,let w=a["w"] as? Double,let h=a["h"] as? Double,h>size*1.45,
     a["align"] as? String=="LEFT",runs.allSatisfy({$0["size"] as? Double==size}) else{return nil}
-  let bands=ink(x,y,w,h,size)
+  let bands=ink(x,y,w,h,size,leading:runs.first?["leading"] as? Double)
   guard (2...200).contains(bands.count),bands.allSatisfy({$0.height>0.35*size && $0.height<1.28*size && $0.minX<0.7*size}) else{return nil}
   let source=value as NSString,full=NSMutableAttributedString(string:value)
   for r in runs{
@@ -68,7 +76,7 @@ struct ProofLayout{
    guard last>start else{return nil}
    var ends=[Int]()
    if index != bands.count-1{
-    for j in start+1..<last where breaks.containsCode(source.character(at:j)){ends.append(j)}
+    for j in start+1..<last where breaks.containsCode(source.character(at:j)) && ![0x00A0,0x202F].contains(source.character(at:j)){ends.append(j)}
    }
    ends.append(last)
    for end in ends{
@@ -80,12 +88,39 @@ struct ProofLayout{
    }
    guard stop>start,best<max(0.09*band.width,size*0.48),abs(bounds.height-band.height)<size*0.3 else{return nil}
    let sub=source.substring(with:NSRange(location:start,length:stop-start))
-   let baseline=band.midY+bounds.midY
-   rows.append(["x":0,"y":baseline,"value":sub,"start":start,"inkWidth":band.width])
+   let baseline=Double(band.midY+bounds.midY)
+   rows.append(["x":0.0,"y":baseline,"value":sub,"start":start,"inkWidth":band.width])
    start=stop
   }
   guard source.substring(from:start).trimmingCharacters(in:breaks).isEmpty else{return nil}
+  if let step=runs.first?["leading"] as? Double,step>0,abs(h-step*Double(rows.count))<=1,
+     runs.allSatisfy({$0["leading"] as? Double==step}){
+   let origins=rows.enumerated().map{($0.element["y"] as! Double)-Double($0.offset)*step}
+   let y=origins.reduce(0,+)/Double(rows.count)
+   if origins.allSatisfy({abs($0-y)<size*0.12}){
+    for i in rows.indices{rows[i]["y"]=y+Double(i)*step}
+   }
+  }
   return rows
+ }
+
+ // Pre-0.9.1 files recorded a warning instead of the actual case style.
+ // Only infer a change if the unmodified string fails, one alternative
+ // fits every line and the UTF-16 indices of all style runs stay valid.
+ func recoverStory(_ node:inout Obj,caseHint:Bool)->Int?{
+  if let rows=recover(node){node["rows"]=rows;return rows.count}
+  guard caseHint,let text=node["value"] as? String,text.utf16.count<5000 else{return nil}
+  var match:Obj?
+  for value in [text.uppercased(),text.lowercased()] where value != text{
+   guard text.utf16.count==value.utf16.count,text.unicodeScalars.count==value.unicodeScalars.count,
+         zip(text.unicodeScalars,value.unicodeScalars).allSatisfy({$0.utf16.count==$1.utf16.count}) else{continue}
+   var test=node;test["value"]=value
+   guard let rows=recover(test) else{continue}
+   if match != nil{return nil}
+   test["rows"]=rows;match=test
+  }
+  guard let found=match else{return nil}
+  node=found;return (found["rows"] as? [Obj])?.count
  }
 }
 private extension CharacterSet{
@@ -189,6 +224,35 @@ func composeStory(_ a:inout Obj) throws {
 // backdrop. For a flat backdrop B, A*(q*C+(1-q)*B)+(1-A)*B is the source
 // composition when q=runAlpha/A. This keeps one editable story and its styles.
 extension ProofLayout{
+ // For single-line outlines, measure separated columns of ink against a
+ // uniform backdrop. One cluster may contain overlapping glyphs or accents.
+ func outlineColumns(_ a:Obj)->[[Double]]?{
+  guard let runs=a["runs"] as? [Obj],runs.count==1,a["stroke"]==nil,
+        let rows=a["rows"] as? [Obj],rows.count==1,
+        let r=runs.first,r["gradient"]==nil,let size=r["size"] as? Double,size*scale>=32,
+        let color=r["fill"] as? [Double],color.count>=3,
+        let x=a["x"] as? Double,let y=a["y"] as? Double,let w=a["w"] as? Double,let h=a["h"] as? Double,
+        h<1.65*size,w>size*2,w*scale<=10000,h*scale<1500,x>=0,y>=0,
+        x+w<=Double(width)/scale,y+h<=Double(height)/scale,
+        let bg=backdrop(a),bg.stable else{return nil}
+  let channel=(0..<3).max{abs(color[$0]-bg.rgb[$0])<abs(color[$1]-bg.rgb[$1])}!
+  let contrast=(color[channel]-bg.rgb[channel])*paintOpacity(color)*(a["alpha"] as? Double ?? 1)
+  guard abs(contrast)>80 else{return nil}
+  let top=Int(ceil(y*scale)),bottom=Int((y+h)*scale)
+  guard top<bottom else{return nil}
+  var columns=[[Double]](),on=false
+  for col in Int(ceil(x*scale))..<Int((x+w)*scale){
+   let ink=(top..<bottom).contains{row in
+    (Double(data[4*(width*row+col)+channel])-bg.rgb[channel])/contrast>0.5
+   }
+   if ink{
+    if !on{columns.append([Double(col)/scale-x,0])}
+    columns[columns.count-1][1]=Double(col+1)/scale-x
+   }
+   on=ink
+  }
+  return (3...96).contains(columns.count) ? columns:nil
+ }
  func backdrop(_ a:Obj)->(rgb:[Double],stable:Bool)?{
   guard let x=a["x"] as? Double,let y=a["y"] as? Double,let w=a["w"] as? Double,let h=a["h"] as? Double else{return nil}
   let l=max(0,Int(ceil(x*scale))),r=min(width,Int(floor((x+w)*scale)))

@@ -14,6 +14,18 @@ const base={name:'框',visible:true,opacity:1,absoluteTransform:[[1,0,4],[0,1,9]
 const fill=[{type:'SOLID',color:{r:1,g:.5,b:0}}];
 const text={...base,type:'TEXT',name:'中文',characters:'中文 & A',getStyledTextSegments:()=>[{start:0,end:6,fontName:{family:'PingFang SC',style:'Regular'},fontSize:18,letterSpacing:{unit:'PIXELS',value:0},lineHeight:{unit:'AUTO'},fills:fill,textCase:'ORIGINAL',textDecoration:'NONE'}],exportAsync:async()=>'<svg><text><tspan x="8.25" y="18.5">中文 &amp; A</tspan></text></svg>'};
 (async()=>{
+ const literal='Quét mã QR để tham gia nhóm Zalo hỗ trợ sau bán hàng của\u00a0xTool';
+ for(const rendered of [literal,literal.toUpperCase()]){
+  const tag={...text,characters:literal,getStyledTextSegments:()=>[{...text.getStyledTextSegments()[0],end:literal.length,textCase:'UPPER'}],
+   exportAsync:async()=>'<svg><text><tspan x="0" y="34.65">'+rendered.slice(0,35)+'</tspan><tspan x="0" y="78.47">'+rendered.slice(36).replace(/\u00a0/,' ')+'</tspan></text></svg>'};
+  const layer=await env.pack(tag,{x:0,y:0},{notes:[],liveText:0},{});
+  assert.equal(layer.value,literal.toUpperCase());
+  assert.deepEqual(layer.rows.map(r=>r.value),['QUÉT MÃ QR ĐỂ THAM GIA NHÓM ZALO HỖ','TRỢ SAU BÁN HÀNG CỦA\u00a0XTOOL']);
+  assert.equal(layer.rows[1].start,36);
+ }
+ const casing=env.displayText('straße X😀',[{start:0,end:6,textCase:'UPPER'},{start:6,end:10,textCase:'LOWER'}]);
+ assert.equal(casing.value,'STRASSE x😀');assert.equal(casing.offsets[6],7);assert.equal(casing.offsets[10],11);
+ console.log('Displayed case, wrapped baselines, nonbreaking space and expanded style ranges OK');
  figma.currentPage.selection=[{...base,type:'FRAME',cornerRadius:0,children:[{...base,type:'RECTANGLE',cornerRadius:6,fills:fill},text,{...base,type:'VECTOR',exportAsync:async()=>'<svg><path d="M0 0 L1 2"/></svg>'},{...base,type:'ELLIPSE',effects:[{type:'DROP_SHADOW'}]}]}];
  await figma.ui.onmessage({action:'save'});let d=msgs.pop();assert(!d.error,d.error);let k=d.doc.kids[0].kids;assert.deepEqual(k.map(x=>x.kind),['rect','text','svg','bitmap']);assert.equal(k[1].rows[0].value,'中文 & A');assert.equal(k[1].rows[0].y,18.5);
  console.log('Mock Figma export OK including mixed Chinese and XML chars, SVG, effects');
@@ -71,6 +83,27 @@ const text={...base,type:'TEXT',name:'中文',characters:'中文 & A',getStyledT
  let opened=[];figma.openExternal=url=>opened.push(url);
  await figma.ui.onmessage({action:'wake',token:'../unsafe'});assert(!opened.length);
  await figma.ui.onmessage({action:'wake',token:'lp7-'+'1'.repeat(32)});assert.equal(opened[0],'layerport://receive/lp7-'+'1'.repeat(32));
+ await figma.ui.onmessage({action:'wake',image:true,token:'lp7-'+'2'.repeat(32)});assert.equal(opened[1],'layerport://image/lp7-'+'2'.repeat(32));
+ const bitmapFrame={...base,type:'FRAME',absoluteBoundingBox:{x:17,y:20,width:800,height:2000},
+  get children(){throw Error('must bypass layer traversal')},
+  exportAsync:async opt=>{
+   assert.equal(opt.format,'PNG');assert.equal(opt.useAbsoluteBounds,true);
+   const bytes=Buffer.alloc(33);bytes[0]=137;bytes[1]=80;bytes.write('IHDR',12);
+   bytes.writeUInt32BE(800*opt.constraint.value,16);bytes.writeUInt32BE(2000*opt.constraint.value,20);return bytes;
+  }};
+ for(const scale of [1,2,3,4]){
+  figma.currentPage.selection=[bitmapFrame,bitmapFrame,bitmapFrame];
+  await figma.ui.onmessage({action:'save',multi:true,imageScale:scale});
+  const flat=msgs.pop();assert(flat.doc,flat.error);assert.equal(flat.doc.imageScale,scale);
+  assert.equal(flat.doc.assets.length,3);
+  flat.doc.boards.forEach((b,i)=>{
+   assert.deepEqual([b.w,b.h,b.kids.length,b.kids[0].kind,b.kids[0].imageIndex],[800,2000,1,'bitmap',i]);
+   assert.deepEqual([flat.doc.assets[i].w,flat.doc.assets[i].h],[800*scale,2000*scale]);
+  });
+ }
+ figma.currentPage.selection=[{...base,absoluteBoundingBox:{width:4000,height:5000}}];
+ await figma.ui.onmessage({action:'save',imageScale:4});assert.match(msgs.pop().error,/降低倍率/);
+ console.log('Image transfer: 1–4x PNG, multi-artboard, memory cap, no SVG traversal, dedicated handoff OK');
  console.log('Multiple boards, mask scopes, ellipse/rounded corners, original image sizing, deduplication, handoff ticket OK');
  figma.viewport.bounds={x:0,y:0,width:500,height:400};figma.currentPage.children=[{...card,id:'mock-frame'}];figma.currentPage.selection=[];
  await figma.ui.onmessage({action:'save'});assert.equal(msgs.pop().options[0].id,'mock-frame');

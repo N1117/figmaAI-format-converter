@@ -88,7 +88,36 @@ private func solid(_ s:String)->[Int]?{
  return [i>>16,(i>>8)&255,i&255]
 }
 
-func vectorSpec(_ xml:String)->Obj?{
+// Illustrator may report stale visibleBounds while creating a compound
+// path on a subsequent artboard. Fit filled artwork once in source space.
+private func fitFill(_ parts:[Obj],_ size:CGSize)->[Obj]?{
+ guard size.width>0,size.height>0 else{return nil}
+ let path=CGMutablePath()
+ for part in parts{
+  guard let knots=part["knots"] as? [[Double]],let first=knots.first else{return nil}
+  path.move(to:CGPoint(x:first[0],y:first[1]))
+  var prev=first
+  for k in knots.dropFirst() + (part["closed"] as? Bool == true ? [first]:[]){
+   path.addCurve(to:CGPoint(x:k[0],y:k[1]),control1:CGPoint(x:prev[4],y:prev[5]),control2:CGPoint(x:k[2],y:k[3]))
+   prev=k
+  }
+ }
+ let box=path.boundingBoxOfPath
+ guard box.width>0.000001,box.height>0.000001 else{return nil}
+ return parts.map{part in
+  var out=part
+  out["knots"]=(part["knots"] as! [[Double]]).map{k -> [Double] in
+   var v=k
+   for i in [0,2,4]{
+    v[i]=(k[i]-Double(box.minX))*Double(size.width/box.width)
+    v[i+1]=(k[i+1]-Double(box.minY))*Double(size.height/box.height)
+   }
+   return v
+  }
+  return out
+ }
+}
+func vectorSpec(_ xml:String,fit:CGSize?=nil)->Obj?{
  guard let svg=try? XMLDocument(xmlString:xml,options:[.nodeLoadExternalEntitiesNever]).rootElement(),svg.name=="svg" else{return nil}
  let elements=(svg.children ?? []).compactMap{$0 as? XMLElement}
  guard elements.count==1,let path=elements.first,path.name=="path" else{return nil}
@@ -107,6 +136,9 @@ func vectorSpec(_ xml:String)->Obj?{
  if stroke != "none"{
   guard let c=solid(stroke),let w=Double(attr("stroke-width") ?? "1"),w.isFinite,w>0 else{return nil}
   obj["stroke"]=c;obj["width"]=w;obj["cap"]=attr("stroke-linecap") ?? "butt";obj["join"]=attr("stroke-linejoin") ?? "miter"
+ }
+ if obj["stroke"]==nil,let size=fit,let fitted=fitFill(parts,size){
+  obj["parts"]=fitted;obj["fitted"]=true
  }
  return obj["fill"] != nil || obj["stroke"] != nil ? obj:nil
 }

@@ -51,9 +51,16 @@ func validateBoards(_ o:Obj)throws{
   return true
  }) else{throw Issue("请检查画板数量、大小或内容。")}
 }
-func validateSVG(_ xml:String)throws{
+// Figma can emit a numeric entity for every byte of a layer name. Drop
+// only unreferenced element IDs, never decode entities in SVG content.
+func validatedSVG(_ raw:String)throws->String{
+ var xml=raw
+ if raw.contains("&#"),raw.range(of:#"(?i)href\s*=|url\s*\(|<style\b|<use\b"#,options:.regularExpression)==nil{
+  xml=raw.replacingOccurrences(of:#"(<(?:svg|path|g|rect|circle|ellipse|polygon|line|polyline)\b)\s+id\s*=\s*(?:"[^"<>]*&#[^"<>]*"|'[^'<>]*&#[^'<>]*')"#,with:"$1",options:.regularExpression)
+ }
  let bad="(?i)<!DOCTYPE|<!ENTITY|<\\?|<(?:[a-z0-9_]+:)?(?:script|image|foreignObject|iframe|embed|object|style|a|animate|set)\\b|\\son[a-z]+\\s*=|href\\s*=\\s*[\"'](?!#)|url\\(\\s*(?!#)|xml:base|@import|&#|\\\\"
  guard xml.contains("<svg"),xml.range(of:bad,options:.regularExpression)==nil else{throw Issue("包含未支持的外部资源或 SVG 内容，请在 Figma 中简化复杂矢量后重试。")}
+ return xml
 }
 // The original frame already contains bleed. Its outer edge is not the artboard.
 struct PrintPlan {
@@ -83,7 +90,35 @@ struct PrintPlan {
   guard abs(t.width/pt-widthMM)<0.01,abs(t.height/pt-heightMM)<0.01,margins.allSatisfy({abs($0/pt-Self.bleedMM)<0.01}) else{throw Issue("印刷检查未通过。请核对 AI 文档的画板尺寸和四边出血。")}
  }
 }
-func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=false,destination:URL?=nil,canvas:CanvasOptions?=nil,automated:Bool=false)throws->Job{
+// A direct image transfer has no paths, scripts, custom file references or
+// editable content. Rebuild a small bitmap-only document before conversion.
+func imageDocument(_ raw:Obj)throws->Obj{
+ try validateBoards(raw)
+ let list=pages(raw),invalid=Issue("高清整图数据不完整，请从 Figma 重新导出。")
+ guard raw["source"] as? String=="figma",let scale=raw["imageScale"] as? Int,(1...4).contains(scale),
+       let assets=raw["assets"] as? [Obj],assets.count==list.count else{throw invalid}
+ var boards=[Obj](),notes=[String]()
+ for (i,b) in list.enumerated(){
+  let im=assets[i]
+  guard let w=b["w"] as? Double,let h=b["h"] as? Double,
+        let W=im["w"] as? Int,let H=im["h"] as? Int,min(W,H)>0,max(W,H)<=8192,W*H<=32_000_000,
+        abs(Double(W)-w*Double(scale))<=1,abs(Double(H)-h*Double(scale))<=1,
+        let s=im["data"] as? String,s.hasPrefix("iVBORw0KGgo"),
+        let ref=b["ref"] as? String,let kids=b["kids"] as? [Obj],kids.count==1,
+        kids[0]["kind"] as? String=="bitmap",kids[0]["imageIndex"] as? Int==i else{throw invalid}
+  let name=String((b["name"] as? String ?? "Frame").prefix(120))
+  let image:Obj=["kind":"bitmap","name":name,"x":0.0,"y":0.0,"alpha":1.0,"w":w,"h":h,"imageIndex":i]
+  notes.append("\(name) · 高清整图 \(W) × \(H) px")
+  boards.append(["name":name,"source":"figma","w":w,"h":h,"ref":ref,"kids":[image],"liveText":0,"sourceText":0,"notes":[notes.last!]])
+ }
+ var d=boards[0]
+ if boards.count>1{d.removeValue(forKey:"kids");d.removeValue(forKey:"ref");d["boards"]=boards}
+ d["version"]=2;d["assets"]=assets;d["imageScale"]=scale;d["notes"]=notes
+ d["name"]=String((raw["name"] as? String ?? "Frame").prefix(120))
+ return d
+}
+func prepare(_ source:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=false,destination:URL?=nil,canvas:CanvasOptions?=nil,automated:Bool=false)throws->Job{
+ let input=try source.map{$0["imageScale"] == nil ? $0:try imageDocument($0)}
  let fm=FileManager.default
  var d=input ?? ["source":"illustrator"]
  // Only the Mac save panel can provide an external destination.
@@ -122,7 +157,8 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
   let key="original-\(index)."+(data.first==137 ? "png":"jpg")
   try data.write(to:dir.child(key));assetKeys[index]=key;return key
  }
- var revised=[String]()
+ var revised=[String](),caseHints=Set<String>()
+ var boardNumber=0
  func node(_ obj:Obj,depth:Int)throws->Obj{
   var a=obj
   count+=1
@@ -146,11 +182,19 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
    }
   }
   if kind=="text",a["rows"]==nil,proof==nil,let bytes=proofBytes{proof=ProofLayout(bytes,proofWidth)}
-  if kind=="text",a["rows"]==nil,let rows=proof?.recover(a){
-   a["rows"]=rows
-   revised.append(String((a["name"] as? String ?? "文字").prefix(35))+" · 根据原稿还原 \(rows.count) 行可编辑文字")
+  if kind=="text",a["rows"]==nil,let proof=proof{
+   let name=a["name"] as? String ?? "文字",hint=caseHints.contains(String(decoding:name.utf16.prefix(45),as:UTF16.self))
+   if let lines=proof.recoverStory(&a,caseHint:hint){
+    let changed=(a["value"] as? String) != (obj["value"] as? String)
+    revised.append(String(name.prefix(35))+" · 根据原稿还原 \(lines) 行可编辑文字"+(changed ? "及大小写":""))
+   }
   }
   if kind=="text"{
+   a.removeValue(forKey:"inkColumns")
+   if outline,let runs=a["runs"] as? [Obj],(runs.first?["size"] as? Double ?? 0)>=32{
+    if proof==nil,let bytes=proofBytes{proof=ProofLayout(bytes,proofWidth)}
+    a["inkColumns"]=proof?.outlineColumns(a)
+   }
    addGradientSamples(&a)
    if hasMixedAlpha(a){
     if proof==nil,let bytes=proofBytes{proof=ProofLayout(bytes,proofWidth)}
@@ -169,15 +213,17 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
    }
    let key="layer-\(count).png";try pngData(a.removeValue(forKey:"data")).write(to:dir.child(key));a["asset"]=key
   }else if kind=="svg"{
-   guard let xml=a.removeValue(forKey:"xml") as? String else{throw Issue("缺少矢量数据。")}
+   guard let raw=a.removeValue(forKey:"xml") as? String else{throw Issue("缺少矢量数据。")}
+   let xml:String,location="画板 \(boardNumber) · "+String((a["name"] as? String ?? "SVG").prefix(70))
    if let backup=a.removeValue(forKey:"backup"){
     let png="fallback-\(count).png";try pngData(backup).write(to:dir.child(png));a["fallbackAsset"]=png
    }
-   do{try validateSVG(xml)}catch{
-    if let key=a["fallbackAsset"] as? String{a["kind"]="bitmap";a["asset"]=key;revised.append("复杂矢量使用备用图");return a}
-    throw error
+   do{xml=try validatedSVG(raw)}catch{
+    if let key=a["fallbackAsset"] as? String{a["kind"]="bitmap";a["asset"]=key;revised.append(location+" · 使用透明备用图");return a}
+    throw Issue(location+" · "+error.localizedDescription)
    }
-   if let spec=vectorSpec(xml){a["native"]=spec}
+   if let w=a["w"] as? NSNumber,let h=a["h"] as? NSNumber,
+      let spec=vectorSpec(xml,fit:CGSize(width:w.doubleValue,height:h.doubleValue)){a["native"]=spec}
    let key="vector-\(count).svg";try Data(xml.utf8).write(to:dir.child(key));a["asset"]=key
   }
   return a
@@ -188,6 +234,9 @@ func prepare(_ input:Obj?,dir:URL,template:URL,printMode:Bool?=nil,outline:Bool=
   let all=pages(o),printJob=d["printPlan"] != nil
   var prepared=[Obj](),records=[String](),nLive=0,nTotal=0,hasCounts=true
   for (i,b) in all.enumerated(){
+   boardNumber=i+1
+   let suffix=" · 大小写或装饰线需校对"
+   caseHints=Set((b["notes"] as? [String] ?? []).filter{$0.hasSuffix(suffix)}.map{String($0.dropLast(suffix.count))})
    let raw=try pngData(b["ref"])
    proof=nil;proofBytes=raw;proofWidth=b["w"] as! Double
    let key=i==0 ? "source.png":"source-\(i).png"

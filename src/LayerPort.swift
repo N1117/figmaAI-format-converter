@@ -21,6 +21,20 @@ final class StateModel:ObservableObject{
  private var scanning=false
  private var queued:(URL,Obj)?
  private var lastTicket:String?
+ private var imageRequest:(ticket:String,expiry:Date)?
+ private var receivedImageTicket:String?
+ var imageOnly:Bool{incoming && input?["imageScale"] as? Int != nil}
+ var imageInfo:String{
+  guard let images=input?["assets"] as? [Obj],images.indices.contains(boardNumber),
+        let w=images[boardNumber]["w"] as? Int,let h=images[boardNumber]["h"] as? Int else{return "PNG"}
+  return "\(w) × \(h) px"
+ }
+ private func deliverImage(){
+  guard let req=imageRequest,req.expiry>Date(),req.ticket==receivedImageTicket,req.ticket==lastTicket,
+        imageOnly,autoReceive,!busy,!waiting,job==nil,sourceURL != nil else{return}
+  imageRequest=nil;receivedImageTicket=nil
+  if alongside && !manual && !packing && warning.isEmpty{go()}
+ }
  @Published var reusable:ReusableAI?
  @Published var allowReuse=true
  var copying=false
@@ -37,6 +51,7 @@ final class StateModel:ObservableObject{
    receive(item.0,parsed:item.1)
    NSApp.activate(ignoringOtherApps:true)
    if let w=NSApp.windows.first(where:{$0.title=="LayerPort"}){w.deminiaturize(nil);w.makeKeyAndOrderFront(nil)}
+   deliverImage()
    return
   }
   scanning=true
@@ -85,9 +100,9 @@ final class StateModel:ObservableObject{
  @Published var exported:URL?
  var spec:String{
   let layout=canvas.summary(boards)
-  return briefs.last.render(name:input == nil ? "印刷品":name,size:layout,outline:outline)
+  return briefs.last.render(name:input == nil ? "印刷品":name,size:layout,outline:outline,imageOnly:imageOnly)
  }
- var packing:Bool{includeBrief || includeFonts}
+ var packing:Bool{includeBrief || (includeFonts && !imageOnly)}
  func copySpec(){
   let clip=NSPasteboard.general;clip.clearContents()
   copied=clip.setString(spec,forType:.string)
@@ -111,18 +126,30 @@ final class StateModel:ObservableObject{
   return incoming ? "用插件导出一个画框":"请先在 AI 中选中目标画板"
  }
  func reset(){
+  receivedImageTicket=nil
   reusable=nil;copying=false;sourceURL=nil;boardNumber=0;job=nil;report="";score="";images=[nil,nil,nil];index=0;warning="";input=nil;waiting=false;canvas=CanvasOptions();exported=nil
  }
  func receive(_ url:URL,parsed:Obj?=nil){
-  if !url.isFileURL{if autoReceive{receiver.async{[handoff] in handoff.wake(url)}};return}
+  if !url.isFileURL{
+   if autoReceive{
+    receiver.async{[handoff] in handoff.wake(url)}
+    if url.scheme=="layerport",url.host=="image",url.path.range(of:"^/lp7-[0-9a-f]{32}$",options:.regularExpression) != nil{
+     imageRequest=(url.lastPathComponent,Date().addingTimeInterval(300))
+     deliverImage()
+    }
+   }
+   return
+  }
   guard !busy,!editingCanvas else{return}
   do{
-   let d=try parsed ?? loadDoc(url)
-   lastTicket=d["handoff"] as? String
+   let raw=try parsed ?? loadDoc(url)
+   let d=raw["imageScale"] == nil ? raw:try imageDocument(raw)
+   lastTicket=raw["handoff"] as? String
    if let ticket=lastTicket{receiver.async{[handoff] in handoff.mark(["handoff":ticket])}}
    reset();showProof=false;incoming=d["source"] as? String=="figma";input=d
    if incoming && !url.path.hasPrefix(assets.path+"/"){sourceURL=url}
-   canvas.bleed=printEligible && boards.allSatisfy{PrintPlan($0)?.standard != nil}
+   if imageOnly && parsed != nil && raw["generator"] as? String=="LayerPort 0.9.2"{receivedImageTicket=lastTicket}
+   canvas.bleed = !imageOnly && printEligible && boards.allSatisfy{PrintPlan($0)?.standard != nil}
    refreshBoard()
    report=(d["notes"] as? [String] ?? []).joined(separator:"\n")
    if incoming,d["sourceText"]==nil,(report.contains("裁切或蒙版组") || report.contains("文字填充")){
@@ -136,7 +163,7 @@ final class StateModel:ObservableObject{
    let fm=FileManager.default
    let root=try fm.url(for:.applicationSupportDirectory,in:.userDomainMask,appropriateFor:nil,create:true).child("LayerPort")
    try fm.createDirectory(at:root,withIntermediateDirectories:true)
-   let folder=root.child("Figma-0.8.0")
+   let folder=root.child("Figma-0.9.2")
    if !fm.fileExists(atPath:folder.path){try fm.copyItem(at:assets.child("plugin"),to:folder)}
    NSWorkspace.shared.activateFileViewerSelecting([folder.child("manifest.json")])
    pluginHelp=true
@@ -147,8 +174,8 @@ final class StateModel:ObservableObject{
   let defaultFolder=incoming && alongside ? sourceURL?.deletingLastPathComponent():nil
   guard let out=defaultFolder ?? choose(true,"保存到此文件夹") else{return}
   startedAt=Date()
-  let finalURL=Delivery.destination(at:out,name:name,printPlan:printMode && boards.count==1 ? plan:nil,outline:outline,incoming:incoming)
-  let curves=incoming && outline
+  let curves=incoming && outline && !imageOnly
+  let finalURL=Delivery.destination(at:out,name:name,printPlan:printMode && boards.count==1 ? plan:nil,outline:curves,incoming:incoming,imageOnly:imageOnly)
   exported=nil
   warning="";busy=true;waiting=false;score="";index=0;images[1]=nil;images[2]=nil;job=nil
   let d=incoming ? input:nil
@@ -213,11 +240,11 @@ final class StateModel:ObservableObject{
    }catch{warning=error.localizedDescription}
    refreshBoard()
   }
-  if incoming && !copying && warning.isEmpty{reusable=ReusableAI(j,canvas:canvas,outline:outline,report:lines.joined(separator:"\n"))}
+  if incoming && !copying && warning.isEmpty{reusable=ReusableAI(j,canvas:canvas,outline:outline && !imageOnly,report:lines.joined(separator:"\n"))}
   var reveal=j.result
   if incoming && packing && warning.isEmpty{
    do{
-    let pack=try Delivery.bundle(ai:j.result,jobDir:j.dir,spec:includeBrief ? spec:nil,fonts:includeFonts,license:assets.child("OFL.txt"))
+    let pack=try Delivery.bundle(ai:j.result,jobDir:j.dir,spec:includeBrief ? spec:nil,fonts:includeFonts && !imageOnly,license:assets.child("OFL.txt"))
     reveal=pack.file
     report="供应商包已生成 · 字体文件 \(pack.included) 个\n"+report
     if !pack.skipped.isEmpty{

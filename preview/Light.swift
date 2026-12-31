@@ -111,7 +111,7 @@ struct LightView:View{
    }
    Toggle("手动运行 AI 脚本",isOn:$m.manual)
    Divider()
-   Text("LayerPort 0.9  ·  预览版")
+   Text("LayerPort 0.9.2  ·  预览版")
   }label:{Image(systemName:"gearshape").font(.system(size:16,weight:.medium)).foregroundColor(muted).frame(width:28,height:28)}
   .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize().help("设置与工具").accessibilityLabel("设置与工具")
  }
@@ -270,6 +270,11 @@ struct LightView:View{
     .help(m.stats+" · 等比缩放与单位换算").accessibilityLabel("调整画板尺寸").accessibilityValue(m.outputPage?.caption ?? "")
    Divider()
    VStack(alignment:.leading,spacing:10){
+    if m.imageOnly{
+     caption("高清整图")
+     Label(m.imageInfo,systemImage:"photo").font(.system(size:14,weight:.medium))
+     caption("每个画板一张 PNG")
+    }else{
     caption("文字")
     HStack(spacing:3){
      ForEach([false,true],id:\.self){outline in
@@ -288,6 +293,7 @@ struct LightView:View{
     if m.outline {caption("转曲后无法改字")}
     if let b=m.selectedBoard,let live=b["liveText"] as? Int,let total=b["sourceText"] as? Int,live<total{
      Button{m.showReport=true}label:{Label("\(total-live) 层文字已合并",systemImage:"exclamationmark.triangle")}.foregroundColor(.orange).buttonStyle(.plain)
+    }
     }
    }
    VStack(alignment:.leading,spacing:10){
@@ -316,7 +322,7 @@ struct LightView:View{
      }.frame(height:25).contentShape(Rectangle())
     }.buttonStyle(.plain)
     if expanded{
-     Toggle("打包字体",isOn:$m.includeFonts).onChange(of:m.includeFonts){_ in m.changed()}.help("可识别的 OFL 字体会随文件打包，其他字体列出名称。")
+     if !m.imageOnly{Toggle("打包字体",isOn:$m.includeFonts).onChange(of:m.includeFonts){_ in m.changed()}.help("可识别的 OFL 字体会随文件打包，其他字体列出名称。")}
      HStack{
       Toggle("附制作说明",isOn:$m.includeBrief).onChange(of:m.includeBrief){_ in m.changed()}
       Spacer()
@@ -383,7 +389,7 @@ struct LightView:View{
       if let url=m.exported{Spacer();Button("显示文件"){reveal(url)}.buttonStyle(.plain).foregroundColor(accent)}
      }
     }
-    mainAction(isPartial ? "重试":m.packing ? "生成 AI 和 ZIP":m.outline ? "生成转曲 AI":"生成 AI",
+    mainAction(isPartial ? "重试":m.packing ? "生成 AI 和 ZIP":m.imageOnly ? "生成整图 AI":m.outline ? "生成转曲 AI":"生成 AI",
                isPartial ? "arrow.clockwise":"arrow.up.right"){m.go()}
    }
   }.font(.system(size:12))

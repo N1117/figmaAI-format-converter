@@ -205,7 +205,7 @@ async function pack(n,o,d,ctx){
  }
  if(t==='TEXT'&&!turned&&n.characters){
   const spans=n.getStyledTextSegments(['fontName','fontSize','fills','lineHeight','letterSpacing','textCase','textDecoration']);
-  const runs=[];
+  const runs=[],display=displayText(n.characters,spans);
   for(const p of spans){
    const paints=visible(p.fills),grad=paints.length===1?linearFill(paints[0]):null;
    let col=paint(paints);
@@ -220,17 +220,23 @@ async function pack(n,o,d,ctx){
    const size=p.fontSize;
    const lh=p.lineHeight.unit==='AUTO'?size*1.2:(p.lineHeight.unit==='PERCENT'?size*p.lineHeight.value/100:p.lineHeight.value);
    const tracking=p.letterSpacing.unit==='PERCENT'?p.letterSpacing.value*10:p.letterSpacing.value*1000/size;
-   if(p.textCase!=='ORIGINAL'||p.textDecoration!=='NONE')hard('大小写或装饰线需校对');
-   runs.push({start:p.start,end:p.end,family:p.fontName.family,style:p.fontName.style,size:size,fill:col,leading:lh,tracking:tracking,gradient:grad||undefined});
+   if(!['ORIGINAL','UPPER','LOWER','TITLE'].includes(p.textCase)||p.textDecoration!=='NONE')hard('大小写或装饰线需校对');
+   runs.push({start:display.offsets[p.start],end:display.offsets[p.end],family:p.fontName.family,style:p.fontName.style,size:size,fill:col,leading:lh,tracking:tracking,gradient:grad||undefined});
   }
   if(!runs.length)return null;
-  z.kind='text';z.runs=runs;z.value=n.characters;z.align=n.textAlignHorizontal;
+  z.kind='text';z.runs=runs;z.value=display.value;z.align=n.textAlignHorizontal;
   if(s&&line>0){z.stroke=s;z.weight=line}
   if(s===false)hard('复杂文字描边需校对');
   // SVG text rows preserve baselines for both single-style and mixed-style lines.
   try{
    const xml=await render(()=>n.exportAsync({format:'SVG_STRING',svgOutlineText:false,useAbsoluteBounds:true}));
-   const rows=readRows(xml,n.characters);
+   let rows=readRows(xml,z.value);
+   if(!rows.length&&z.value!==n.characters){
+    rows=readRows(xml,n.characters).map(row=>{
+     const start=display.offsets[row.start],end=display.offsets[row.start+row.value.length];
+     return {x:row.x,y:row.y,start,value:z.value.slice(start,end)};
+    });
+   }
    if(rows.length){
     z.rows=rows;
     if(rows.length>1)hard('已记录 '+rows.length+' 行基线');
@@ -253,6 +259,26 @@ async function pack(n,o,d,ctx){
  }
  return flat('图片、旋转文字或复杂外观',t!=='TEXT'&&!visible(n.fills).some(v=>v.type==='IMAGE'));
 }
+// Figma characters contain the typed string, while SVG typically contains
+// the rendered string. Track both UTF-16 offsets, including expansions like ß.
+function displayText(source,spans){
+ let value='',at=0;
+ const offsets=[0];
+ for(const p of spans){
+  if(p.start!==at||p.end>source.length||p.end<=at)throw Error('文字样式范围异常，请重新导出');
+  const raw=source.slice(at,p.end);
+  let out='';
+  for(const ch of raw){
+   const title=p.textCase==='TITLE'&&(at===0||/\s/.test(source[at-1]));
+   const next=p.textCase==='UPPER'||title?ch.toUpperCase():p.textCase==='LOWER'?ch.toLowerCase():ch;
+   out+=next;at+=ch.length;offsets[at]=value.length+out.length;
+  }
+  // Keep contextual casing, e.g. final sigma, on a single style span.
+  value+=p.textCase==='LOWER'?raw.toLowerCase():out;
+ }
+ if(at!==source.length)throw Error('文字样式范围不完整，请重新导出');
+ return {value,offsets};
+}
 function unescapeXML(v){
  return v.replace(/&#(x?[\da-fA-F]+);/g,(_,c)=>String.fromCodePoint(c[0]==='x'?parseInt(c.slice(1),16):Number(c))).replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&quot;/g,'"').replace(/&apos;/g,"'").replace(/&amp;/g,'&');
 }
@@ -270,13 +296,13 @@ function readRows(xml,value){
  pieces.sort((a,b)=>Math.abs(a.y-b.y)<0.2?a.x-b.x:a.y-b.y);
  // Match rendered fragments to UTF-16 source ranges, keeping leading spaces and avoiding
  // any character substitutions. Reject uncertain rows so the Mac can fit a paragraph.
- const out=[];let pos=0;
+ const out=[],normalized=value.replace(/[\u00a0\u202f]/g,' ');let pos=0;
  for(const p of pieces){
-  let start=value.indexOf(p.str,pos);
+  let start=normalized.indexOf(p.str.replace(/[\u00a0\u202f]/g,' '),pos);
   if(start<0||value.slice(pos,start).trim())return [];
   let row=out[out.length-1];
   if(!row||Math.abs(row.y-p.y)>=0.2){
-   row={x:p.x,y:p.y,value:p.str,start:start};out.push(row);
+   row={x:p.x,y:p.y,value:value.slice(start,start+p.str.length),start:start};out.push(row);
   }else{
    if(/[\r\n]/.test(value.slice(pos,start)))return [];
    row.value=value.slice(row.start,start+p.str.length);
@@ -300,6 +326,28 @@ function nearby(){
  if(!options.length)throw Error('请先选一个画框或组，再点导出。');
  figma.ui.postMessage({options:options.slice(0,30)});
 }
+// Read IHDR rather than assuming Figma rendered the requested scale.
+async function imageBoard(n,b,scale,ctx){
+ const limit=8192,area=32000000;
+ const w=Math.ceil(b.width*scale),h=Math.ceil(b.height*scale);
+ if(![1,2,3,4].includes(scale)||Math.max(w,h)>limit||w*h>area)
+  throw Error(n.name+' 超过单张图片限制（长边 8192 px，3200 万像素），请降低倍率或拆分画框。');
+ const bytes=await png(n,scale,true);
+ function uint(k){return ((bytes[k]*256+bytes[k+1])*256+bytes[k+2])*256+bytes[k+3]}
+ const W=uint(16),H=uint(20);
+ if(bytes.length<33||bytes[0]!==137||bytes[1]!==80||uint(12)!==0x49484452||
+    !W||!H||Math.abs(W-b.width*scale)>1||Math.abs(H-b.height*scale)>1)
+  throw Error(n.name+' 未能按 '+scale+'× 渲染，请降低倍率后重试。');
+ const ref=await png(n,Math.min(1,2048/Math.max(b.width,b.height)),true);
+ ctx.bytes+=4*(Math.ceil(bytes.length/3)+Math.ceil(ref.length/3));
+ if(ctx.bytes>=590000000)throw Error('图片总量过大，请分批导出或降低倍率。');
+ const imageIndex=ctx.assets.length;
+ ctx.assets.push({w:W,h:H,data:b64(bytes)});
+ return {version:2,generator:'LayerPort 0.9.2',source:'figma',name:n.name,w:b.width,h:b.height,
+  imageScale:scale,ref:b64(ref),liveText:0,sourceText:0,originals:1,
+  notes:['高清整图 · '+W+' × '+H+' px · '+scale+'×'],
+  kids:[{kind:'bitmap',name:n.name,imageIndex,x:0,y:0,w:b.width,h:b.height,alpha:1}]};
+}
 async function encode(m){
  const started=Date.now();
  const sel=m.id?[await figma.getNodeByIdAsync(m.id)]:m.ids?await Promise.all(m.ids.map(id=>figma.getNodeByIdAsync(id))):Array.from(figma.currentPage.selection);
@@ -312,11 +360,16 @@ async function encode(m){
   if(!b||b.width<=0||b.height<=0||Math.max(b.width,b.height)>16000)throw Error('请使用宽高在 0 到 16000 px 之间的画框。');
  }
  if(!m.ids&&sel.length>1)sel.sort((x,y)=>x.absoluteBoundingBox.y-y.absoluteBoundingBox.y||x.absoluteBoundingBox.x-y.absoluteBoundingBox.x);
- const ctx={pending:new Map(),assets:[]};
+ const ctx={pending:new Map(),assets:[],bytes:0};
  const boards=[];
  for(let i=0;i<sel.length;i++){
   const n=sel[i],b=n.absoluteBoundingBox;
-  const d={version:1,generator:'LayerPort 0.8',source:'figma',name:n.name,w:b.width,h:b.height,notes:[],kids:[],sourceText:countText(n),liveText:0,flatText:0,originals:0};
+  if(m.imageScale){
+   info('渲染高清整图 '+(i+1)+' / '+sel.length+' · '+m.imageScale+'×');
+   boards.push(await imageBoard(n,b,m.imageScale,ctx));
+   continue;
+  }
+  const d={version:1,generator:'LayerPort 0.9.2',source:'figma',name:n.name,w:b.width,h:b.height,notes:[],kids:[],sourceText:countText(n),liveText:0,flatText:0,originals:0};
   info('读取图层、字体与原图   '+(i+1)+' / '+sel.length+'   '+n.name);
   const parts=await Promise.all([pack(n,b,d,ctx),png(n,Math.min(1,4096/Math.max(d.w,d.h)),true)]);
   if(!parts[0])throw Error(n.name+' 的内容为空。');
@@ -325,7 +378,8 @@ async function encode(m){
   boards.push(d);
  }
  const sum=k=>boards.reduce((a,v)=>a+v[k],0);
- const out=boards.length===1?boards[0]:{generator:'LayerPort 0.8',source:'figma',name:boards[0].name+' 等 '+boards.length+' 个画板',w:boards[0].w,h:boards[0].h,boards,notes:boards.map(p=>p.name+' · '+p.notes[0]),liveText:sum('liveText'),sourceText:sum('sourceText'),originals:sum('originals')};
+ const out=boards.length===1?boards[0]:{generator:'LayerPort 0.9.2',source:'figma',name:boards[0].name+' 等 '+boards.length+' 个画板',w:boards[0].w,h:boards[0].h,boards,notes:boards.map(p=>p.name+' · '+p.notes[0]),liveText:sum('liveText'),sourceText:sum('sourceText'),originals:sum('originals')};
+ if(m.imageScale)out.imageScale=m.imageScale;
  if(ctx.assets.length)out.assets=ctx.assets;
  if(ctx.assets.length||boards.length>1)out.version=2;
  out.exportMs=Date.now()-started;
@@ -412,5 +466,5 @@ async function decode(d){
 }
 figma.showUI(__html__,{width:390,height:576,themeColors:true});
 figma.ui.onmessage=async m=>{try{if(m.action==='save')await encode(m);else if(m.action==='wake'&&/^lp7-[a-f0-9]{32}$/.test(m.token)){
-  try{figma.openExternal('layerport://receive/'+m.token)}catch(_){info('请保持 Mac 版 LayerPort 运行，保存到桌面或下载后自动接收。')}
+  try{figma.openExternal('layerport://'+(m.image?'image':'receive')+'/'+m.token)}catch(_){info('请打开 Mac 版 LayerPort，拖入已保存的文件。')}
  }else if(m.action==='nearby')nearby();else if(m.action==='load')await decode(m.doc)}catch(e){figma.ui.postMessage({error:String(e)})}};

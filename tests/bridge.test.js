@@ -53,6 +53,8 @@ function convert(kids,mode='mrap',automated=true){
      get justification(){return alignment},set justification(v){alignment=v},
      set start(v){start=v},set end(v){end=v},get length(){return end-start}}
    },
+   uuid:'id'+doc.textFrames.length,
+   createOutline(){doc.textFrames.splice(doc.textFrames.indexOf(tf),1);return {pageItems:[]}},
    characters,duplicate(){checks++;return {contents:text,remove(){}}}
   }
   doc.textFrames.push(tf)
@@ -66,12 +68,17 @@ function convert(kids,mode='mrap',automated=true){
     activate(){},saveAs(f){f.exists=true;files[f.name]=true}}
   }}}
  const setup={source:'figma',name:'Test',w:216,h:154,kids,sourceText:kids.length,liveText:kids.length,automated}
+ if(mode==='outline')setup.outline=true
  const env={app,File,$:{fileName:'/job/LayerPort.jsx',gc(){collections++}},UserInteractionLevel:{},CoordinateSystem:{},DocumentColorSpace:{},
   Justification:{CENTER:2,RIGHT:3},RGBColor:function(){this.typename='RGBColor'},IllustratorSaveOptions:function(){},alert(){alerts++}}
  const result=vm.runInNewContext(source.replace('/*CONFIG*/null',JSON.stringify(setup)),env)
  return {doc,redraws,alerts,reads,writes,checks,collections,attempts,files,report:files['report.txt'],result}
 }
 const jobs=Array.from({length:11},(_,i)=>row(i<7?'Title':'Line 1\rLine 2'))
+const outlined=convert([{...row('Test'),inkColumns:[[0,3],[4,7],[8,12]]},row('A\rB')],'outline')
+assert.equal(outlined.result,'OK')
+assert.equal(outlined.doc.textFrames.length,0)
+assert.ok(outlined.files['Illustrator.ai'])
 const ok=convert(jobs)
 assert.equal(ok.result,'OK')
 assert.equal(ok.reads,4) // single-line text must never touch paragraph spacing

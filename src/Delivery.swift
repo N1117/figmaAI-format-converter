@@ -5,7 +5,7 @@ import Foundation
 struct PrintBrief:Codable,Equatable {
  var paper="",weight="",method="",sides="",finish="",qty="",notes=""
  var blank:Bool{[paper,weight,method,sides,finish,qty,notes].allSatisfy{$0.trimmingCharacters(in:.whitespacesAndNewlines).isEmpty}}
- func render(name:String,size:String,outline:Bool)->String{
+ func render(name:String,size:String,outline:Bool,imageOnly:Bool=false)->String{
   func value(_ s:String)->String{
    let t=s.trimmingCharacters(in:.whitespacesAndNewlines)
    return t.isEmpty ? "待确认":t
@@ -15,7 +15,7 @@ struct PrintBrief:Codable,Equatable {
    "纸张 / 材料    "+value(paper),"克重 / 厚度    "+value(weight),
    "印刷方式        "+value(method),"印刷面数        "+value(sides),
    "后道工艺        "+value(finish),"制作数量        "+value(qty),
-   "", "文件    Illustrator · RGB · 已嵌入图片 · "+(outline ? "文字已转曲":"保留可编辑文字"),
+   "", "文件    Illustrator · RGB · 已嵌入图片 · "+(imageOnly ? "高清整图":outline ? "文字已转曲":"保留可编辑文字"),
    "备注    "+value(notes),"",
    "请按成品尺寸核对文件，有待确认项请先反馈，确认后再制作。"
   ].joined(separator:"\n")
@@ -76,7 +76,7 @@ struct SendPack {
 }
 enum Delivery {
  static let fm=FileManager.default
- static func destination(at dir:URL,name:String,printPlan:PrintPlan?,outline:Bool,incoming:Bool)->URL{
+ static func destination(at dir:URL,name:String,printPlan:PrintPlan?,outline:Bool,incoming:Bool,imageOnly:Bool=false)->URL{
   let keep=CharacterSet(charactersIn:"/\\:*?\"<>|").union(.controlCharacters)
   var stem=name.components(separatedBy:keep).joined(separator:"-").trimmingCharacters(in:CharacterSet(charactersIn:" .\t\n"))
   while stem.utf8.count>120{stem.removeLast()}
@@ -84,7 +84,7 @@ enum Delivery {
   if !incoming{stem="Figma"}
   else{
    if let p=printPlan{stem+="-"+(p.standard ?? "印刷")+"-3mm"}
-   stem+=outline ? "-转曲":"-可编辑"
+   stem+=imageOnly ? "-高清整图":outline ? "-转曲":"-可编辑"
   }
   var index=1
   while true {

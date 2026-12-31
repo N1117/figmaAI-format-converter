@@ -1,7 +1,7 @@
 import AppKit
 import Foundation
 
-// Figma chooses the save path. Accept only new, complete files with a 0.7/0.8
+// Figma chooses the save path. Accept only new, complete files with a supported
 // delivery ticket. Deep links can never specify a path, command or destination.
 final class Handoff {
  private let started=Date()
@@ -19,7 +19,7 @@ final class Handoff {
   return dirs
  }
  func wake(_ url:URL){
-  guard url.scheme=="layerport",url.host=="receive",url.path.range(of:"^/lp7-[0-9a-f]{32}$",options:.regularExpression) != nil else{return}
+  guard url.scheme=="layerport",url.host=="receive" || url.host=="image",url.path.range(of:"^/lp7-[0-9a-f]{32}$",options:.regularExpression) != nil else{return}
   let id=url.lastPathComponent
   if seen.contains(id){return}
   expected=id;expires=Date().addingTimeInterval(300);checked.removeAll()
@@ -62,7 +62,7 @@ final class Handoff {
    }
    let modified=(try? u.resourceValues(forKeys:[.contentModificationDateKey]).contentModificationDate)?.timeIntervalSince(started) ?? -10
    guard d["handoff"] as? String==token,d["source"] as? String=="figma",
-         let generator=d["generator"] as? String,["LayerPort 0.7","LayerPort 0.8"].contains(generator),let ms=d["created"] as? Double,
+         let generator=d["generator"] as? String,["LayerPort 0.7","LayerPort 0.8","LayerPort 0.9.1","LayerPort 0.9.2"].contains(generator),let ms=d["created"] as? Double,
          abs(ms/1000-now.timeIntervalSince1970)<7200,
          token==expected || modified >= -1 else{continue}
    mark(d);return (u,d)
