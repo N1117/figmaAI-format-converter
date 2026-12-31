@@ -1,0 +1,290 @@
+<!doctype html><html lang="zh-CN"><meta charset="utf-8">
+<style>
+*{box-sizing:border-box}body{font:12px/1.5 Inter,-apple-system,"PingFang SC",sans-serif;color:var(--figma-color-text,#252335);background:var(--figma-color-bg,#fff);margin:16px 18px;--wash:var(--figma-color-bg-secondary,#f4f4f8);--accent:var(--figma-color-text-brand,#6144cf)}
+button,a,select,textarea{font:inherit;color:inherit}button,a,select,label{cursor:pointer}button,a{display:block;border:0;background:var(--wash);padding:9px 10px;text-align:center;font-weight:550;border-radius:8px;text-decoration:none}button:disabled{opacity:.4;cursor:default}button:hover,a:hover{filter:brightness(.94)}
+h1,h2,p{margin:0}h1{font-size:18px;letter-spacing:-.5px}h2{font-size:16px}small{font-size:11px;opacity:.65;font-weight:450;letter-spacing:0}
+header,section,.row,footer{display:flex;align-items:center;gap:8px}header,footer{justify-content:space-between}header svg{vertical-align:-5px;margin-right:6px}
+input{margin:0;accent-color:#6649df}label{display:flex;align-items:center;gap:7px;padding:4px 0}
+#mode{background:var(--wash);padding:4px;gap:2px;border-radius:10px;margin:14px 0 8px}
+#mode label{flex:1;justify-content:center;position:relative;padding:6px 0;border-radius:7px}
+#mode input{position:absolute;opacity:0}#mode label:has(:checked){color:var(--accent);background:var(--figma-color-bg,#fff);box-shadow:0 1px 3px #21175618;font-weight:600}
+#mode label:focus-within{outline:2px solid var(--accent)}select{border:1px solid #8886;border-radius:6px;background:var(--figma-color-bg,#fff);padding:4px}
+#hint{flex:1;opacity:.8;font-size:11px}#res{min-height:28px;margin:4px 0 10px}
+#save,#link{width:100%;margin:12px 0 5px;padding:11px;font-size:13px}.main{background:#6749de;color:white}#link{background:#137457;color:white}
+.sub{color:var(--accent);background:transparent;padding:4px 0;font-size:12px}footer{border-top:1px solid #87859532;margin:12px 0 0;padding-top:7px}
+#status{margin:9px 0 0;overflow-wrap:anywhere}#notes,#desc{overflow:auto;overflow-wrap:anywhere;white-space:pre-wrap;max-height:82px;font-size:11px;opacity:.77;margin:4px 0}#choices{max-height:108px;overflow:auto}#choices button,#choices label{display:flex;gap:6px;text-align:left;overflow-wrap:anywhere;width:100%;margin-top:4px}
+#view img{object-fit:contain;width:48%;height:90px;background:#9993}#proof{margin-top:7px}#proof button{flex:1}
+dialog{color:inherit;background:var(--figma-color-bg,#fff);border:none;border-radius:15px;box-shadow:0 8px 32px #0002;padding:17px;width:calc(100% - 26px);max-height:96vh}
+dialog::backdrop{background:#110a244d}dialog .row>*{flex:1}dialog .row{margin-top:9px}dialog button{font-size:12px}#retry{margin:10px 0;width:100%}
+textarea{background:var(--wash);border:1px solid #8884;border-radius:8px;resize:vertical;padding:8px;width:100%;height:115px;display:block;margin:8px 0 5px}
+#map{display:block;margin:auto;max-width:100%;max-height:140px;background:#ddd}#feedback{color:var(--accent);font-size:11px;margin-top:4px}#desc{font-size:12px}
+[hidden]{display:none!important}
+</style>
+<header><h1><svg width="23" height="23" viewBox="0 0 24 24" fill="none" stroke="white" stroke-width="1.5" stroke-linejoin="round"><rect width="24" height="24" rx="6" fill="#6749de" stroke="none"/><path d="m4 8 8-4 8 4-8 4Zm0 4 8 4 8-4M4 16l8 4 8-4"/></svg>LayerPort <small>0.9.3</small></h1><button class="sub" id="help">反馈问题</button></header>
+<section id="mode">
+<label><input name="mode" type="radio" id="layers" checked>分层可编辑</label>
+<label><input name="mode" type="radio" id="protect">局部保真</label>
+<label><input name="mode" type="radio" id="image">高清整图</label>
+</section>
+<section id="res"><span id="hint"></span><select hidden id="scale" aria-label="整图倍率"><option value="1">1×</option><option value="2">2×</option><option value="3">3×</option><option value="4" selected>4×</option></select></section>
+<label><input type="checkbox" id="multi">多画板合并为一份 AI</label>
+<label><input type="checkbox" checked id="auto"><span id="action"></span></label>
+<button id="save" class="main"></button>
+<div id="status" role="status"></div><a id="link" hidden>保存 .layerport</a>
+<div id="proof" class="row" hidden><select aria-label="核对页码" id="page"></select><button id="compare">核对 Illustrator 导出的 PNG</button></div>
+<input type="file" accept="image/png" id="proofFile" hidden>
+<div id="notes"></div><div class="row" id="view"></div>
+<footer><button class="sub" id="near">从视野选择画框</button><button class="sub" id="load">从 Illustrator 导入</button></footer>
+<div id="choices"></div><input type="file" id="file" accept=".layerport,.json" hidden>
+<dialog id="dialog" aria-labelledby="title">
+<header><h2 id="title">导出检查</h2><button class="sub" id="close">关闭</button></header>
+<p id="desc"></p><canvas hidden id="map"></canvas>
+<button class="main" id="retry" hidden></button>
+<textarea aria-label="可编辑的诊断信息" id="prompt" maxlength="1600"></textarea>
+<small>仅点击「发送至 ChatGPT」才会把框内文字放入网址，可能自动提交并保存在浏览历史中。请先删去敏感信息。</small>
+<div class="row"><button id="copy">复制诊断</button><button id="gpt">发送至 ChatGPT ↗</button></div><div id="feedback" role="status"></div>
+</dialog>
+<script>
+const el=id=>document.getElementById(id),send=m=>parent.postMessage({pluginMessage:m},'*');
+const multi=el('multi'),auto=el('auto'),dialog=el('dialog'),link=el('link');
+const mode=()=>el('image').checked?'高清整图':el('protect').checked?'局部保真':'分层可编辑';
+const status=s=>el('status').textContent=s;
+let issued=0,last=null,token=null,requested=null,diagnosis={},requestNo=0,exam=null;
+function clearResult(){
+ if(link.hasAttribute('href'))URL.revokeObjectURL(link.href);
+ link.removeAttribute('href');link.hidden=true;el('proof').hidden=true;el('view').replaceChildren();
+ el('notes').textContent='';last=null;token=null;exam=null;
+}
+function busy(v){
+ for(const id of ['save','load','near','layers','protect','image','multi','scale','auto','help','compare','page'])el(id).disabled=v;
+ if(v){requestNo++;el('choices').replaceChildren();clearResult();status('处理中…')}
+}
+function refresh(){
+ ++requestNo;clearResult();requested=null;diagnosis={};
+ const image=el('image').checked;
+ el('scale').hidden=!image;
+ el('hint').textContent=image?'每页一张 PNG，文字和图形合并。':el('protect').checked?'矢量和部分描边转为局部图片，保留普通文字。':'保留文字、原图与剪贴蒙版。';
+ el('action').textContent=image?'保存后请求直接生成 AI':'保存后切换到 LayerPort';
+ el('save').textContent=image?'导出高清整图 · '+el('scale').value+'×':multi.checked?'导出多个画板 → Mac':'导出选区 → Mac';
+ status('本机处理 · 请先打开 Mac 版 0.9.2');
+}
+function start(id,reuse){
+ const ids=Array.from(el('choices').querySelectorAll('input:checked')).map(k=>k.value);
+ if(!reuse&&!id&&el('choices').querySelector('input')&&!ids.length){status('请先勾选画框。');return}
+ const prev=reuse&&requested;
+ requested={action:'save',multi:multi.checked,id:prev?prev.id:id,ids:prev?prev.ids:ids.length?ids:undefined,
+  imageScale:el('image').checked?Number(el('scale').value):0,protect:el('protect').checked};
+ ++requestNo;diagnosis={};busy(true);send(requested);
+}
+multi.onchange=()=>{el('choices').replaceChildren();refresh()};
+el('layers').onchange=el('protect').onchange=el('image').onchange=el('scale').onchange=refresh;
+el('save').onclick=()=>start();
+function buildFile(){
+ if(!last)return;
+ if(link.hasAttribute('href'))URL.revokeObjectURL(link.href);
+ link.removeAttribute('href');link.hidden=true;
+ const bytes=crypto.getRandomValues(new Uint8Array(16));
+ token=auto.checked?'lp7-'+Array.from(bytes,b=>b.toString(16).padStart(2,'0')).join(''):null;
+ issued=Date.now();
+ const doc=Object.assign(token?{handoff:token,created:issued}:{},last);
+ const originals=doc.assets;delete doc.assets;
+ const pieces=[JSON.stringify(doc).slice(0,-1)];
+ if(originals){
+  pieces.push(',"assets":[');
+  originals.forEach((im,i)=>{if(i)pieces.push(',');pieces.push(JSON.stringify(im))});
+  pieces.push(']');
+ }
+ pieces.push('}');
+ const blob=new Blob(pieces,{type:'application/octet-stream'});
+ if(blob.size>=600000000)throw Error('超过 600 MB，请减少画板数量或拆分大图。');
+ link.href=URL.createObjectURL(blob);
+ const suffix=(last.imageScale?'-'+last.imageScale+'x':requested.protect?'-局部保真':'')+(token&&last.imageScale?'-'+token.slice(-8):'');
+ link.download=(last.name.replace(/[\\/:*?"<>|]/g,'-').slice(0,75)||'Figma')+suffix+'.layerport';
+ link.textContent=auto.checked?(last.imageScale?'保存并请求生成 AI':'保存并打开 LayerPort'):'保存 .layerport';
+ link.hidden=false;
+}
+auto.onchange=()=>{if(last)try{buildFile()}catch(e){failure(String(e),diagnosis)}};
+link.onclick=e=>{
+ if(token&&Date.now()-issued>120000)try{buildFile()}catch(err){e.preventDefault();failure(String(err),diagnosis);return}
+ if(!token){status('保存后拖入 Mac 版，调整画板尺寸再生成。');return}
+ const ticket=token,image=!!last.imageScale;
+ status('保存到桌面或下载文件夹。未自动生成时，拖入 LayerPort 后点生成。');
+ setTimeout(()=>send({action:'wake',token:ticket,image}),350);
+};
+el('near').onclick=()=>{requested=null;diagnosis={};busy(true);send({action:'nearby'})};
+el('load').onclick=()=>el('file').click();
+el('file').onchange=async e=>{
+ const f=e.target.files[0];if(!f)return;
+ requested=null;diagnosis={action:'load'};busy(true);
+ try{send({action:'load',doc:JSON.parse((await f.text()).replace(/^\uFEFF/,''))})}
+ catch(_){failure('无法读取，请选择 .layerport 文件。',diagnosis)}
+ e.target.value='';
+};
+// Do not put file names, raw Figma errors, layer text, or images into a shared report.
+function issue(title,message,summary,suggestion,showMap=false){
+ const d=diagnosis;
+ el('title').textContent=title;el('desc').textContent=message;
+ el('map').hidden=!showMap;el('feedback').textContent='';
+ el('retry').hidden=!suggestion;
+ if(suggestion){
+  el('retry').textContent=suggestion.label;
+  el('retry').onclick=()=>{
+   dialog.close();
+   if(suggestion.multi)multi.checked=true;
+   if(suggestion.mode)el(suggestion.mode).checked=true;
+   if(suggestion.scale)el('scale').value=String(suggestion.scale);
+   const prev=requested&&diagnosis.ids?Object.assign({},requested,{ids:diagnosis.ids,id:undefined}):requested;
+   refresh();requested=prev;start(undefined,true);
+  };
+ }
+ const report=['请排查 LayerPort Figma 插件 0.9.3 与 Mac 0.9.2 的转换问题，给出修复方案和复测步骤。'];
+ report.push(d.action==='load'?'方向：Illustrator → Figma':'模式：'+mode()+(el('image').checked?' '+el('scale').value+'×':''));
+ if(d.count)report.push('画板数：'+d.count);
+ if(d.board&&d.w&&!last)report.push('处理到第 '+d.board+' 页，'+d.w+' × '+d.h+' px');
+ if(last&&!last.imageScale)report.push('可编辑文字 '+last.liveText+'/'+last.sourceText+' 层，局部转图 '+(d.protectedCount||0)+' 处');
+ report.push('现象：'+summary);
+ el('prompt').value=report.join('\n').slice(0,1600);
+ if(!dialog.open)dialog.showModal();
+}
+function repair(){
+ if(diagnosis.action==='load')return null;
+ if(!requested)return null;
+ if(!requested.imageScale&&!requested.protect)return {label:'改用局部保真重导',mode:'protect'};
+ if(!requested.imageScale&&diagnosis.allowed&&diagnosis.allowed.length)
+  return {label:'整页转图重导 · '+diagnosis.allowed[0]+'×（不可编辑）',mode:'image',scale:diagnosis.allowed[0]};
+ return null;
+}
+function failure(raw,d){
+ busy(false);diagnosis=d||{};status('未完成 · 请查看诊断');
+ let fix=null;
+ const known=[
+  [/选中了多个图层/,'单画板模式选中了多个对象'],[/超过 600 MB|图片总量过大/,'文件总量超限'],
+  [/整图限制|单张图片限制/,'整图像素超限'],[/渲染|PNG/,'渲染失败或 PNG 不完整'],
+  [/文字样式/,'文字样式范围异常'],[/画框已变化|请先选|内容为空|16000 px|最多 30/,'选区或画板尺寸异常'],
+  [/SVG|外部资源/i,'SVG 或外部资源异常'],[/layerport 文件/,'导入文件格式异常']
+ ].find(row=>row[0].test(raw));
+ if(d.action==='save'){
+  if(/选中了多个图层/.test(raw)&&d.count<=30)fix={label:'合并多画板重试',multi:true};
+  else if(requested&&requested.imageScale){
+   const lower=(d.allowed||[]).find(x=>x<requested.imageScale);
+   if(lower)fix={label:'改为 '+lower+'× 重导',scale:lower};
+   else if(!known||/不完整/.test(raw))fix={label:'按原倍率重试'};
+  }else if(!known||/SVG|渲染|文字样式/.test(raw))fix=repair();
+ }
+ issue('处理未完成',raw.slice(0,450),known?known[1]:'未分类异常。请补充去除敏感信息后的报错。',fix);
+}
+el('help').onclick=()=>issue('反馈转换问题','如遇 Mac 端 SVG 报错或标志变形，可先试局部保真。请在下方补充现象。',exam||'请在这里补充报错、页码或位置。',repair()||(!requested&&diagnosis.action!=='load'?{label:'用局部保真导出当前选区',mode:'protect'}:null));
+el('close').onclick=()=>dialog.close();
+el('copy').onclick=async()=>{
+ const t=el('prompt');t.focus();t.select();
+ let ok=false;
+ try{ok=document.execCommand('copy')}catch(_){}
+ if(!ok)try{await navigator.clipboard.writeText(t.value);ok=true}catch(_){}
+ el('feedback').textContent=ok?'已复制。':'文字已选中，请按 ⌘C。';
+};
+el('gpt').onclick=()=>{
+ const prompt=el('prompt').value.trim();
+ if(!prompt)return;
+ send({action:'gpt',prompt});
+ el('feedback').textContent='若未打开或未填入，请复制诊断后粘贴。';
+};
+function showDoc(doc,d){
+ busy(false);last=doc;diagnosis=d;
+ const pages=doc.boards||[doc];
+ status(pages.length+' 个画板 · '+(doc.imageScale?doc.assets.map(im=>im.w+' × '+im.h).filter((s,i,a)=>a.indexOf(s)===i).slice(0,3).join('、')+' px':'文字 '+doc.liveText+'/'+doc.sourceText+' 层 · 原图 '+doc.originals+' 处 · 局部转图 '+d.protectedCount+' 处'));
+ el('notes').textContent=pages.length>1?doc.notes.join('\n'):doc.notes.slice(1).join('\n');
+ el('page').replaceChildren(...pages.map((p,i)=>new Option('第 '+(i+1)+' 页',String(i))));
+ el('page').hidden=pages.length===1;el('proof').hidden=false;
+ try{buildFile()}catch(e){failure(String(e),d);return}
+ if(!doc.imageScale&&doc.liveText!==doc.sourceText)
+  issue('文字需要复核','部分文字已合并进图片。可关闭后保存本次文件，或在原稿调整文字效果再导出。','文字图层数量不一致。',null);
+}
+onmessage=e=>{
+ if(e.source!==parent||!e.data)return;
+ const m=e.data.pluginMessage;if(!m)return;
+ if(m.status)status(m.status);
+ if(m.options){
+  busy(false);status(multi.checked?'勾选后点导出。':'点画框名称即可导出。');
+  for(const a of m.options){
+   const b=document.createElement(multi.checked?'label':'button');
+   if(multi.checked){const c=document.createElement('input');c.type='checkbox';c.value=a.id;b.appendChild(c)}else b.onclick=()=>start(a.id);
+   b.appendChild(document.createTextNode(a.name+'  ·  '+a.w+' × '+a.h));el('choices').appendChild(b);
+  }
+ }
+ if(m.error)failure(m.error,m.diag||{});
+ if(m.doc)showDoc(m.doc,m.diag);
+ if(m.preview){
+  busy(false);el('notes').textContent=m.notes.join('\n');
+  if(m.ref){status('左为原稿，右为转换结果');for(const src of [m.ref,m.preview]){const img=new Image();img.src='data:image/png;base64,'+src;el('view').appendChild(img)}}
+ }
+};
+// Compare in premultiplied sRGB on black and white, so transparent colors
+// cannot create false positives and lost white artwork still registers.
+function pixels(src,w,h){
+ const c=document.createElement('canvas');c.width=w;c.height=h;
+ const g=c.getContext('2d',{willReadFrequently:true});g.imageSmoothingQuality='high';
+ g.drawImage(src,0,0,w,h);
+ return g.getImageData(0,0,w,h).data;
+}
+function diff(a,b,w,h){
+ const stride=Math.ceil(w/24),cells=new Uint16Array(stride*Math.ceil(h/24));
+ let n=0,top=0,peak=0;
+ for(let i=0;i<a.length;i+=4){
+  const da=a[i+3]-b[i+3];
+  let max=0;
+  for(let j=0;j<3;j++){
+   const delta=(a[i+j]*a[i+3]-b[i+j]*b[i+3])/255;
+   max=Math.max(max,Math.abs(delta),Math.abs(delta-da));
+  }
+  if(max<=24)continue;
+  n++;
+  const p=i/4,cell=Math.floor(p%w/24)+stride*Math.floor(p/w/24);
+  if(++cells[cell]>peak){peak=cells[cell];top=cell}
+ }
+ return {n,peak,x:Math.min(w-1,top%stride*24+12),y:Math.min(h-1,Math.floor(top/stride)*24+12),cells,stride};
+}
+function paintMap(ref,w,h,result){
+ const c=el('map');c.width=w;c.height=h;
+ const g=c.getContext('2d');g.drawImage(ref,0,0,w,h);g.fillStyle='#eb164c88';
+ result.cells.forEach((n,i)=>{if(n>=12)g.fillRect(i%result.stride*24,Math.floor(i/result.stride)*24,24,24)});
+ g.lineWidth=Math.max(1,Math.max(w,h)/230);g.strokeStyle='#00eb98';
+ g.strokeRect(result.x-32,result.y-32,64,64);
+}
+el('page').onchange=()=>{exam=null};
+el('compare').onclick=()=>el('proofFile').click();
+el('proofFile').onchange=async e=>{
+ const f=e.target.files[0];e.target.value='';if(!last||!f)return;
+ const run=requestNo,idx=Number(el('page').value),p=(last.boards||[last])[idx];
+ let ref,actual;
+ el('compare').disabled=true;el('page').disabled=true;exam=null;
+ try{
+  const header=new DataView(await f.slice(0,24).arrayBuffer());
+  if(header.byteLength<24||header.getUint32(0)!==0x89504e47||header.getUint32(4)!==0x0d0a1a0a||header.getUint32(12)!==0x49484452)throw Error();
+  const fw=header.getUint32(16),fh=header.getUint32(20);
+  if(!fw||!fh||fw*fh>40000000||Math.max(fw,fh)>16384)throw Error();
+  if(run!==requestNo)return;
+  if(Math.abs(fw-p.w*fh/p.h)>1.1&&Math.abs(fh-p.h*fw/p.w)>1.1){
+   issue('画面比例不符','请从 Illustrator 按画板导出本页 PNG，关闭额外出血。','第 '+(idx+1)+' 页 PNG 与源画板比例不一致。',null);return;
+  }
+  const bytes=atob(p.ref),buf=new Uint8Array(bytes.length);
+  for(let i=0;i<buf.length;i++)buf[i]=bytes.charCodeAt(i);
+  ref=await createImageBitmap(new Blob([buf],{type:'image/png'}));
+  actual=await createImageBitmap(f);
+  if(run!==requestNo)return;
+  const k=Math.min(1,2048/Math.max(ref.width,ref.height));
+  const w=Math.max(1,Math.round(ref.width*k)),h=Math.max(1,Math.round(ref.height*k));
+  const r=diff(pixels(ref,w,h),pixels(actual,w,h),w,h);
+  exam='第 '+(idx+1)+' 页，抽样尺寸 '+w+' × '+h+'，通道差大于 24 的像素占 '+(100*r.n/(w*h)).toFixed(3)+'%。';
+  if(r.n)exam+='差异密集处距左 '+Math.round(100*r.x/w)+'%，距顶 '+Math.round(100*r.y/h)+'%。';
+  if(!r.n){status(exam+' 未发现明显差异，印前仍需核对。');return}
+  paintMap(ref,w,h,r);
+  issue('请核对画面',exam+' 绿框标出重点，红色为差异区域。抗锯齿和色彩设置也会造成差异。',exam,repair(),true);
+ }catch(_){
+  if(run===requestNo)issue('无法读取对照图','请选择按画板导出的 PNG，长边不超过 16384 px、总像素不超过 4000 万。','对照图读取失败。',null);
+ }finally{
+  if(ref)ref.close();if(actual)actual.close();
+  if(run===requestNo){el('compare').disabled=false;el('page').disabled=false}
+ }
+};
+refresh();
+</script></html>
