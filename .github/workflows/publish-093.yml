@@ -1,0 +1,63 @@
+name: Publish LayerPort Figma 0.9.3 and Mac 0.9.2
+on:
+  push:
+    branches: [archive-layerport-093]
+    paths: [.github/workflows/publish-093.yml]
+permissions:
+  contents: write
+jobs:
+  publish:
+    if: github.repository == 'N1117/figmaAI-format-converter' && github.event.before == 'b8b65e8f01e4959a722d1a8db14643e982b7af57'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Validate the three archived files and restore the source history
+        shell: bash
+        run: |
+          set -euo pipefail
+          base64 -d LayerPort-0.9.3.bundle.0.b64 > source.bundle
+          base64 -d LayerPort-Figma-0.9.3.zip.0.b64 > LayerPort-Figma-0.9.3.zip
+          cat LayerPort-0.9.2-Mac.zip.{0,1}.b64 | base64 -d > LayerPort-0.9.2-Mac.zip
+          sha256sum -c <<'SUMS'
+          0c0f71be67ae580835d8bf5b32744833371362cddf3668027cc0cc2ab5ebf379  source.bundle
+          965b26eaf5549050bba9e6b581aa2eeb404226988634fcf6e295986e88caaf1a  LayerPort-Figma-0.9.3.zip
+          247600cdbd0e50a6cccf9dbbce8003db822eb451b1efec264807ae2b7cabbe01  LayerPort-0.9.2-Mac.zip
+          SUMS
+          git bundle verify source.bundle
+          git fetch --no-tags ./source.bundle refs/heads/preview/0.9:refs/heads/restored093
+          test "$(git rev-parse restored093)" = 61e244e0061de9c9a66c9798f0124c9cc63dfca3
+          test "$(git rev-parse restored093^)" = 45737801e657f0f4129a378d14977049f9294709
+          git merge-base --is-ancestor origin/preview/0.9 restored093
+          test "$(git rev-parse origin/main)" = b4ce84613270e30bf55f105258e0a47475f2594d
+      - name: Publish readable source on main while retaining both earlier backups
+        shell: bash
+        run: |
+          set -euo pipefail
+          git config user.name 'github-actions[bot]'
+          git config user.email '41898282+github-actions[bot]@users.noreply.github.com'
+          export GIT_INDEX_FILE="$RUNNER_TEMP/layerport-index"
+          git read-tree restored093
+          git restore --source=origin/main --staged -- LayerPort-0.6.bundle.b64 LayerPort-0.9.bundle.b64
+          merge=$(git commit-tree "$(git write-tree)" -p origin/main -p restored093 -m 'LayerPort · Figma 0.9.3 与 Mac 0.9.2 源码、安装说明及历史备份')
+          git tag v0.9.3 restored093
+          git tag v0.9.2-mac restored093^
+          git push --atomic origin "$merge:refs/heads/main" refs/heads/restored093:refs/heads/preview/0.9 refs/tags/v0.9.3 refs/tags/v0.9.2-mac
+      - name: Release the original verified ZIP files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cat > notes.md <<'NOTES'
+          **首次使用请下载下方两个 ZIP。已有 Mac 0.9.2 的用户只需更新 Figma 插件。**
+
+          1. 解压 LayerPort-0.9.2-Mac.zip，退出旧版，打开 LayerPort.app。需要 Apple 芯片 Mac、macOS 13 或更新版本、Figma 桌面版和 Adobe Illustrator。
+          2. 解压 LayerPort-Figma-0.9.3.zip，在 Figma 桌面版的「插件 → 开发 → 从 manifest 导入插件」中选取该包内的 plugin/manifest.json。Mac 应用内置插件仍为 0.9.2。
+          3. 选择分层可编辑、局部保真或高清整图，保存后在 LayerPort 确认画板尺寸并生成 AI。自动接收无响应时，可直接拖入 .layerport 文件。
+
+          新增局部图形转图、PNG 差异复核、错误诊断及可选的修复脚本。使用 ChatGPT 或 Codex 前请检查发送的内容。
+
+          预览版采用本地临时签名，未经过 Apple 公证。尚未完成新版插件与 Illustrator 的全流程实机验证。输出为 RGB，请在交付前复核文字、二维码、颜色和出血。
+          NOTES
+          gh release create v0.9.3 --verify-tag --prerelease --title 'LayerPort · Figma 0.9.3 + Mac 0.9.2 预览版' --notes-file notes.md LayerPort-Figma-0.9.3.zip LayerPort-0.9.2-Mac.zip
