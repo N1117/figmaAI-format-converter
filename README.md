@@ -1,8 +1,25 @@
-# LayerPort 0.9.2 预览版 · Figma ↔ Illustrator
+# LayerPort · Figma ↔ Illustrator
 
-Apple Silicon · macOS 13+ · Figma Desktop · Adobe Illustrator
+**Figma 插件 0.9.3 · Mac 0.9.2 预览版** · Apple 芯片 Mac · macOS 13+ · Figma 桌面版 · Adobe Illustrator
 
-下载安装包后解压并打开 LayerPort.app。旧稿仍可打开。为保留文字大小写与换行，请在设置中点「安装 Figma 插件」，在 Figma 桌面版的「插件 → 开发 → 从 manifest 导入插件」中选择应用定位的 manifest.json。详见 [预览版使用说明](preview/使用说明.txt)。
+[下载 Mac 应用](https://github.com/N1117/figmaAI-format-converter/releases/download/v0.9.3/LayerPort-0.9.2-Mac.zip) · [下载 Figma 插件](https://github.com/N1117/figmaAI-format-converter/releases/download/v0.9.3/LayerPort-Figma-0.9.3.zip) · [版本记录](https://github.com/N1117/figmaAI-format-converter/releases)
+
+1. 首次使用请下载并解压上面两个包，退出旧版后打开 LayerPort.app。应用使用本地临时签名，尚未经过 Apple 公证。
+2. 在 Figma 桌面版选择「插件 → 开发 → 从 manifest 导入插件」，选择 **0.9.3 插件包** 中的 `plugin/manifest.json`。Mac 应用内置的是旧版 0.9.2。已安装的用户请看[更新说明](Figma-0.9.3/使用说明.txt)。
+3. 选中画框导出，将 .layerport 文件拖入 LayerPort，核对尺寸并生成 AI。若自动接收未响应，可直接手动拖入。
+4. 印前请复核文字、标志、二维码、颜色和出血。输出为 RGB。图像差异提示仅供校对。
+
+| 模式 | 用途 |
+| --- | --- |
+| 分层可编辑 | 在 Illustrator 继续编辑文字和支持的图层 |
+| 局部保真 | 将部分矢量和描边转为局部位图，尽量保留普通文字 |
+| 高清整图 | 每页嵌入一张 1× 至 4× 的 PNG，页面内文字与图形合并 |
+
+默认本机处理。可选的 ChatGPT 反馈会将诊断框内的文字放入网址，可能直接提交。使用可选的 Codex 修复脚本会处理诊断文本与插件源码副本，可能消耗额度。使用前请检查内容。
+
+## 源码
+
+`Figma-0.9.3/` 是本次独立插件更新，`plugin/` 保留 Mac 0.9.2 内置插件，供桌面编译与旧版测试使用。独立插件可运行 `node Figma-0.9.3/tests/plugin.cjs` 和 `node Figma-0.9.3/tests/ui.cjs` 测试。尚未完成 0.9.3 全流程真机验证。
 
 To build from source, install Xcode Command Line Tools and Node.js. Run `bash tests/check.sh` followed by `bash preview/build.sh` for the 0.9 preview. To build the 0.8.1 interface, run `bash build.sh` and use `build/fixed/LayerPort.app`. Both builds use local ad hoc signatures. The application has not been notarized for external distribution.
 
